@@ -218,7 +218,7 @@ struct RateListener {
 
 impl RateListener {
     fn start(device: AudioObjectID, changed: Arc<AtomicBool>) -> io::Result<Self> {
-        let queue = DispatchQueue::new("dev.ldac-mac.tap-rate", None);
+        let queue = DispatchQueue::new("dev.btpipe.tap-rate", None);
         let listener: PropertyListener = RcBlock::new(move |_, _| {
             changed.store(true, Ordering::Release);
             wake::notify();
@@ -268,7 +268,7 @@ impl TapObject {
                 CATapDescription::alloc(),
                 &NSArray::new(),
             );
-            description.setName(ns_string!("ldac-mac System Audio"));
+            description.setName(ns_string!("btpipe System Audio"));
             description.setPrivate(true);
             description.setMuteBehavior(CATapMuteBehavior::MutedWhenTapped);
             let status = AudioHardwareCreateProcessTap(Some(&description), &mut tap);
@@ -321,7 +321,7 @@ impl AggregateDevice {
                 ns_string!("taps"),
             ],
             &[
-                ns_string!("ldac-mac System Audio").as_ref(),
+                ns_string!("btpipe System Audio").as_ref(),
                 (*device_uid).as_ref(),
                 (*private).as_ref(),
                 (*taps).as_ref(),

@@ -31,7 +31,7 @@ pub fn paired_device(query: &str) -> io::Result<Device> {
     });
     let device = matches.next().ok_or_else(|| {
         io::Error::other(format!(
-            "no paired device matches {query:?}; run ldac-mac list"
+            "no paired device matches {query:?}; run btpipe list"
         ))
     })?;
     if matches.next().is_some() {

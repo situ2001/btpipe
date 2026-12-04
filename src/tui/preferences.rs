@@ -3,7 +3,7 @@ use objc2::AnyThread;
 use objc2_foundation::{NSString, NSUserDefaults};
 use std::{collections::HashMap, io};
 
-const SUITE: &str = "dev.ldac-mac.tui";
+const SUITE: &str = "dev.btpipe.tui";
 const LAST_TAKEOVER: &str = "lastTakeoverAddress";
 const DEVICE_PROFILES: &str = "deviceProfiles";
 const FOLLOW_SOURCE_RATE: &str = "followSourceRate";
@@ -15,7 +15,7 @@ impl Preferences {
     pub(super) fn open() -> io::Result<Self> {
         NSUserDefaults::initWithSuiteName(NSUserDefaults::alloc(), Some(&NSString::from_str(SUITE)))
             .map(Self)
-            .ok_or_else(|| io::Error::other("could not open ldac-mac preferences"))
+            .ok_or_else(|| io::Error::other("could not open btpipe preferences"))
     }
 
     pub(super) fn last_takeover(&self) -> Option<String> {

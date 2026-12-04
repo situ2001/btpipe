@@ -109,7 +109,7 @@ pub(super) fn render(frame: &mut Frame, area: Rect, app: &App) {
             && !active.options.auto_output
         {
             runtime.push(
-                Line::from("  Select ldac-mac Output in Sound settings or your player.")
+                Line::from("  Select btpipe Output in Sound settings or your player.")
                     .fg(Color::Yellow),
             );
         } else if matches!(active.phase, Phase::StartingTap) {

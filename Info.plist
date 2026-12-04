@@ -2,10 +2,10 @@
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "https://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
-    <key>CFBundleIdentifier</key><string>dev.ldac-mac.cli</string>
-    <key>CFBundleName</key><string>ldac-mac</string>
+    <key>CFBundleIdentifier</key><string>dev.btpipe.cli</string>
+    <key>CFBundleName</key><string>btpipe</string>
     <key>NSBluetoothAlwaysUsageDescription</key>
-    <string>Connect to your paired headphones for LDAC playback.</string>
+    <string>Connect to your paired headphones for Bluetooth audio playback.</string>
     <key>NSAudioCaptureUsageDescription</key>
     <string>Forward the audio playing on your Mac to the headphones you select.</string>
 </dict>

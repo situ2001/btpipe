@@ -9,7 +9,7 @@ use std::{
 };
 
 const HAL_DIRECTORY: &str = "/Library/Audio/Plug-Ins/HAL";
-const BUNDLE_NAME: &str = "LDACMacOutput.driver";
+const BUNDLE_NAME: &str = "BTPipeOutput.driver";
 const RELOAD_COMMAND: &str = r#"
 set -eu
 /usr/bin/killall coreaudiod || true
@@ -22,7 +22,7 @@ requirement=$3
 directory=${destination%/*}
 /bin/mkdir -p "$directory"
 # Publish the bundle only after verifying a copy the calling user cannot modify.
-stage=$(/usr/bin/mktemp -d "$directory/.ldac-mac.XXXXXXXX")
+stage=$(/usr/bin/mktemp -d "$directory/.btpipe.XXXXXXXX")
 trap '/bin/rm -rf "$stage"' EXIT
 bundle=$stage/${destination##*/}
 /usr/bin/ditto --noacl "$source" "$bundle"
@@ -45,7 +45,7 @@ on run argv
     repeat with shellArgument in rest of argv
         set commandText to commandText & " " & quoted form of (contents of shellArgument)
     end repeat
-    do shell script (commandText & linefeed & item 1 of argv) with prompt "ldac-mac needs administrator access to manage its Core Audio output driver." with administrator privileges
+    do shell script (commandText & linefeed & item 1 of argv) with prompt "btpipe needs administrator access to manage its Core Audio output driver." with administrator privileges
 end run
 "#;
 
@@ -167,7 +167,7 @@ pub(super) fn require_bundled_driver() -> io::Result<PathBuf> {
         io::Error::new(
             io::ErrorKind::NotFound,
             format!(
-                "{BUNDLE_NAME} is missing. Keep it next to ldac-mac, or run bash scripts/build-hal.sh from the checkout."
+                "{BUNDLE_NAME} is missing. Keep it next to btpipe, or run bash scripts/build-hal.sh from the checkout."
             ),
         )
     })
@@ -235,7 +235,7 @@ fn code_directory_hash(bundle: &Path) -> io::Result<String> {
 fn driver_requirement() -> String {
     let bundle_id = DRIVER_BUNDLE_ID.to_string_lossy();
     format!(
-        "=identifier \"{bundle_id}\" and info[CFBundleIdentifier] = \"{bundle_id}\" and info[CFBundleExecutable] = \"LDACMacOutput\""
+        "=identifier \"{bundle_id}\" and info[CFBundleIdentifier] = \"{bundle_id}\" and info[CFBundleExecutable] = \"BTPipeOutput\""
     )
 }
 
@@ -287,9 +287,9 @@ pub(super) fn apply(action: HalAction) -> io::Result<()> {
     Err(io::Error::new(
         io::ErrorKind::TimedOut,
         if should_be_loaded {
-            "Core Audio did not load the ldac-mac Output driver after restarting."
+            "Core Audio did not load the btpipe Output driver after restarting."
         } else {
-            "ldac-mac Output is still loaded after uninstalling the driver."
+            "btpipe Output is still loaded after uninstalling the driver."
         },
     ))
 }

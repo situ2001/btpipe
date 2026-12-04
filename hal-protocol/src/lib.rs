@@ -1,7 +1,7 @@
 use std::ffi::CStr;
 
-pub const DRIVER_BUNDLE_ID: &CStr = c"dev.ldac-mac.output.driver";
-pub const DEVICE_UID: &CStr = c"dev.ldac-mac.output.device";
+pub const DRIVER_BUNDLE_ID: &CStr = c"dev.btpipe.output.driver";
+pub const DEVICE_UID: &CStr = c"dev.btpipe.output.device";
 
 // A reader renews or releases its lease with a nonzero or zero CFNumber.
 pub const READER_LEASE: u32 = u32::from_be_bytes(*b"aptc");

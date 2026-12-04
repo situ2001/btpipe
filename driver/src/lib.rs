@@ -310,7 +310,7 @@ fn check_device(driver: AudioServerPlugInDriverRef, device: AudioObjectID) -> OS
 ///
 /// A non-null `uuid` must be a live Core Foundation UUID for the duration of this call.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn LDACMacOutput_Create(_: CFAllocatorRef, uuid: CFUUIDRef) -> *mut c_void {
+pub unsafe extern "C" fn BTPipeOutput_Create(_: CFAllocatorRef, uuid: CFUUIDRef) -> *mut c_void {
     // SAFETY: A non-null UUID is live by the factory's caller contract.
     if !uuid.is_null() && uuid_bytes(unsafe { CFUUIDGetUUIDBytes(uuid) }) == PLUGIN_TYPE {
         driver_ref().cast()

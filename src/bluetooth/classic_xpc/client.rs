@@ -76,7 +76,7 @@ pub(super) fn open(
     let deadline = Instant::now() + timeout;
 
     let mut check_in = Dictionary::new()?;
-    check_in.set_string(c"kCBMsgArgName", c"dev.ldac-mac.cli");
+    check_in.set_string(c"kCBMsgArgName", c"dev.btpipe.cli");
     check_in.set_integer(c"kCBMsgArgVersion", CLASSIC_PROTOCOL_VERSION);
     check_in.set_integer(c"kCBMsgArgType", CLASSIC_CLIENT_TYPE);
     check_in.set_dictionary(OPTIONS, &Dictionary::new()?);

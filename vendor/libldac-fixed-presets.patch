@@ -4,7 +4,7 @@
          return LDACBT_E_FAIL;
      }
 -    if( (hLdacBT->error_code_api = ldacBT_assert_eqmid( eqmid )) != LDACBT_ERR_NONE ){
-+    /* ldac-mac: allow fixed encoder startup at any preset in the 2-DH5 table.
++    /* btpipe: allow fixed encoder startup at any preset in the 2-DH5 table.
 +     * The runtime setter validates presets against the same table. */
 +    pCfg = ldacBT_get_config( eqmid, _2_DH5 );
 +    if( pCfg == NULL ){

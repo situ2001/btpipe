@@ -84,9 +84,9 @@ const BAD_SIZE: OSStatus = kAudioHardwareBadPropertySizeError as OSStatus;
 const UNKNOWN_PROPERTY: OSStatus = kAudioHardwareUnknownPropertyError as OSStatus;
 const UNSUPPORTED_FORMAT: OSStatus = kAudioDeviceUnsupportedFormatError as OSStatus;
 
-const DEVICE_NAME: &CStr = c"ldac-mac Output";
-const MANUFACTURER_NAME: &CStr = c"ldac-mac";
-const OUTPUT_MODEL_UID: &CStr = c"dev.ldac-mac.model";
+const DEVICE_NAME: &CStr = c"btpipe Output";
+const MANUFACTURER_NAME: &CStr = c"btpipe";
+const OUTPUT_MODEL_UID: &CStr = c"dev.btpipe.model";
 
 const PLUGIN_CUSTOM_PROPERTIES: &[AudioServerPlugInCustomPropertyInfo] = &[
     AudioServerPlugInCustomPropertyInfo {

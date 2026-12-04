@@ -26,7 +26,7 @@ impl Logs {
         drop(self.worker);
         let dropped = self.dropped.dropped_lines();
         if dropped != 0 {
-            eprintln!("ldac-mac: dropped {dropped} log lines");
+            eprintln!("btpipe: dropped {dropped} log lines");
         }
     }
 }
@@ -65,8 +65,8 @@ mod tests {
                 .unwrap();
             let (dispatch, logs) = capture(filter, output);
             dispatcher::with_default(&dispatch, || {
-                tracing::info!(target: "ldac_mac::playback", target_kbps = 660, "LDAC ABR target changed");
-                tracing::trace!(target: "ldac_mac::playback", elapsed_us = 166_271_u128, "PCM poll wait");
+                tracing::info!(target: "btpipe::playback", target_kbps = 660, "LDAC ABR target changed");
+                tracing::trace!(target: "btpipe::playback", elapsed_us = 166_271_u128, "PCM poll wait");
             });
             logs.finish();
             let mut text = String::new();
@@ -77,7 +77,7 @@ mod tests {
         let normal = collect("");
         assert!(normal.contains("target_kbps=660"));
         assert!(!normal.contains("PCM poll wait"));
-        let trace = collect("ldac_mac=trace");
+        let trace = collect("btpipe=trace");
         assert!(trace.contains("target_kbps=660"));
         assert!(trace.contains("PCM poll wait elapsed_us=166271"));
     }

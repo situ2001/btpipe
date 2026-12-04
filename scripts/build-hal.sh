@@ -3,7 +3,7 @@ set -euo pipefail
 
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 output="$root/target/hal"
-bundle_name=LDACMacOutput.driver
+bundle_name=BTPipeOutput.driver
 bundle="$output/$bundle_name"
 mkdir -p "$output"
 build="$(mktemp -d "$output/.build.XXXXXXXX")"
@@ -19,8 +19,8 @@ MACOSX_DEPLOYMENT_TARGET=14.2 cargo build --locked --release --lib \
   --manifest-path "$root/driver/Cargo.toml" --target "$target" --target-dir "$cargo_target"
 
 xcrun clang -bundle -mmacosx-version-min=14.2 -framework CoreFoundation \
-  -Wl,-dead_strip -Wl,-u,_LDACMacOutput_Create -Wl,-exported_symbol,_LDACMacOutput_Create \
-  "$cargo_target/$target/release/libldac_mac_hal.a" -o "$contents/MacOS/LDACMacOutput"
+  -Wl,-dead_strip -Wl,-u,_BTPipeOutput_Create -Wl,-exported_symbol,_BTPipeOutput_Create \
+  "$cargo_target/$target/release/libbtpipe_hal.a" -o "$contents/MacOS/BTPipeOutput"
 codesign --force --sign - "$build/$bundle_name"
 
 rm -rf "$bundle"

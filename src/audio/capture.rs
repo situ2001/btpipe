@@ -217,7 +217,7 @@ impl SystemAudio {
         let (frames, _) = result.map_err(|status| {
             let operation = match input {
                 Input::Tap => "read Process Tap",
-                Input::Hal => "read ldac-mac Output",
+                Input::Hal => "read btpipe Output",
             };
             status_error(operation, status)
         })?;

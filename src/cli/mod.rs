@@ -79,7 +79,7 @@ enum Command {
         /// Follow capture source sample rate changes automatically
         #[arg(long)]
         follow_rate: bool,
-        /// Automatically route macOS default output to ldac-mac Output and restore on exit
+        /// Automatically route macOS default output to btpipe Output and restore on exit
         #[arg(long)]
         auto_output: bool,
         /// Paired headset name or Bluetooth address
@@ -127,7 +127,7 @@ pub(crate) fn run() -> ExitCode {
     match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
-            eprintln!("ldac-mac: {error}");
+            eprintln!("btpipe: {error}");
             ExitCode::FAILURE
         }
     }
@@ -303,7 +303,7 @@ fn print_event(event: Event) {
         Event::Playback(Playback::CaptureReady { input, .. }) => match input {
             Input::Tap => println!("Streaming system audio. Press Ctrl-C to stop."),
             Input::Hal => println!(
-                "Select ldac-mac Output in Sound settings or your player. Press Ctrl-C to stop."
+                "Select btpipe Output in Sound settings or your player. Press Ctrl-C to stop."
             ),
         },
         Event::Playback(Playback::Closed { sent }) => println!(
@@ -350,7 +350,7 @@ mod cli_tests {
     #[test]
     fn tui_worker_reuses_stream_arguments() {
         let cli = Cli::try_parse_from([
-            "ldac-mac",
+            "btpipe",
             "--tui-events",
             "stream",
             "--xpc",
@@ -372,7 +372,7 @@ mod cli_tests {
     #[test]
     fn test_tone_accepts_a_paired_headset_and_bluetooth_flags() {
         let cli =
-            Cli::try_parse_from(["ldac-mac", "test", "--xpc", "--takeover", "Headset"]).unwrap();
+            Cli::try_parse_from(["btpipe", "test", "--xpc", "--takeover", "Headset"]).unwrap();
         let Some(Command::Test { bluetooth, headset }) = cli.command else {
             panic!("expected the headset test command");
         };
@@ -385,7 +385,7 @@ mod cli_tests {
 
     #[test]
     fn defaults_to_public_backend_hal_and_abr() {
-        let cli = Cli::try_parse_from(["ldac-mac", "stream", "Your headset"]).unwrap();
+        let cli = Cli::try_parse_from(["btpipe", "stream", "Your headset"]).unwrap();
         let Some(Command::Stream {
             bluetooth,
             input: Input::Hal,
@@ -402,7 +402,7 @@ mod cli_tests {
 
     #[test]
     fn takeover_requires_xpc() {
-        let Err(error) = Cli::try_parse_from(["ldac-mac", "stream", "--takeover", "Headset"])
+        let Err(error) = Cli::try_parse_from(["btpipe", "stream", "--takeover", "Headset"])
         else {
             panic!("expected XPC to be required");
         };
@@ -410,7 +410,7 @@ mod cli_tests {
         assert!(error.to_string().contains("--xpc"));
 
         let cli =
-            Cli::try_parse_from(["ldac-mac", "stream", "--xpc", "--takeover", "Headset"]).unwrap();
+            Cli::try_parse_from(["btpipe", "stream", "--xpc", "--takeover", "Headset"]).unwrap();
         let Some(Command::Stream {
             bluetooth,
             input: Input::Hal,
@@ -429,7 +429,7 @@ mod cli_tests {
     #[test]
     fn stream_accepts_tap_and_supported_fixed_bitrates() {
         let cli = Cli::try_parse_from([
-            "ldac-mac",
+            "btpipe",
             "stream",
             "--input",
             "tap",
@@ -448,7 +448,7 @@ mod cli_tests {
         };
         assert_eq!(bitrate, 330);
 
-        let Err(error) = Cli::try_parse_from(["ldac-mac", "stream", "--bitrate", "100", "Headset"])
+        let Err(error) = Cli::try_parse_from(["btpipe", "stream", "--bitrate", "100", "Headset"])
         else {
             panic!("expected an unsupported bitrate to be rejected");
         };

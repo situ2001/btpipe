@@ -4,12 +4,12 @@ on:
   push:
     paths:
       - .github/workflows/homebrew.yml
-      - Formula/ldac-mac.rb
+      - Formula/btpipe.rb
       - Bottles/**
   pull_request:
     paths:
       - .github/workflows/homebrew.yml
-      - Formula/ldac-mac.rb
+      - Formula/btpipe.rb
       - Bottles/**
   workflow_dispatch:
 
@@ -34,10 +34,10 @@ jobs:
         env:
           HOMEBREW_GITHUB_API_TOKEN: ${{ github.token }}
         run: |
-          formula=situ2001/ldac-mac/ldac-mac
+          formula=situ2001/btpipe/btpipe
           brew --version
           GH_TOKEN="$HOMEBREW_GITHUB_API_TOKEN" gh auth setup-git --hostname github.com
-          brew tap situ2001/ldac-mac "$GITHUB_WORKSPACE"
+          brew tap situ2001/btpipe "$GITHUB_WORKSPACE"
           brew install --build-bottle "$formula"
           mkdir bottle-output
           cd bottle-output
@@ -50,7 +50,7 @@ jobs:
 
       - uses: actions/upload-artifact@v7
         with:
-          name: ldac-mac-homebrew-bottle
+          name: btpipe-homebrew-bottle
           path: bottle-output/
           if-no-files-found: error
 
@@ -68,14 +68,14 @@ jobs:
       - name: Install from the tap and launch the CLI
         shell: bash
         run: |
-          formula=situ2001/ldac-mac/ldac-mac
+          formula=situ2001/btpipe/btpipe
           gatekeeper=$(/usr/sbin/spctl --status)
           printf 'Gatekeeper before installation: %s\n' "$gatekeeper"
           test "$gatekeeper" = 'assessments enabled'
-          brew tap situ2001/ldac-mac "$GITHUB_WORKSPACE"
+          brew tap situ2001/btpipe "$GITHUB_WORKSPACE"
           brew install "$formula"
           prefix=$(brew --prefix "$formula")
           jq -e '.poured_from_bottle == true' "$prefix/INSTALL_RECEIPT.json"
-          codesign --verify --strict --verbose=2 "$prefix/bin/ldac-mac"
-          codesign --display --verbose=2 "$prefix/bin/ldac-mac" 2>&1 | grep -Fx 'Signature=adhoc'
-          ldac-mac --help
+          codesign --verify --strict --verbose=2 "$prefix/bin/btpipe"
+          codesign --display --verbose=2 "$prefix/bin/btpipe" 2>&1 | grep -Fx 'Signature=adhoc'
+          btpipe --help

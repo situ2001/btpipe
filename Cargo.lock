@@ -116,6 +116,31 @@ dependencies = [
 ]
 
 [[package]]
+name = "btpipe"
+version = "0.1.0"
+dependencies = [
+ "block2",
+ "cc",
+ "clap",
+ "coreaudio-sys",
+ "crossterm",
+ "dispatch2",
+ "hal-protocol",
+ "libc",
+ "objc2",
+ "objc2-core-audio",
+ "objc2-foundation",
+ "objc2-io-bluetooth",
+ "ratatui",
+ "rtrb",
+ "serde",
+ "serde_json",
+ "tracing",
+ "tracing-appender",
+ "tracing-subscriber",
+]
+
+[[package]]
 name = "by_address"
 version = "1.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -504,31 +529,6 @@ name = "lazy_static"
 version = "1.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "20870f649af7073d53e38067b2a84312175d56ea15217e1b15bc83506ec50afb"
-
-[[package]]
-name = "ldac-mac"
-version = "0.1.0"
-dependencies = [
- "block2",
- "cc",
- "clap",
- "coreaudio-sys",
- "crossterm",
- "dispatch2",
- "hal-protocol",
- "libc",
- "objc2",
- "objc2-core-audio",
- "objc2-foundation",
- "objc2-io-bluetooth",
- "ratatui",
- "rtrb",
- "serde",
- "serde_json",
- "tracing",
- "tracing-appender",
- "tracing-subscriber",
-]
 
 [[package]]
 name = "libc"

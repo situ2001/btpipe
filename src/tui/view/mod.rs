@@ -82,7 +82,7 @@ fn render_header(frame: &mut Frame, area: Rect, app: &App, context: Context) {
     ])
     .areas(area);
 
-    frame.render_widget(Line::from(" ldac-mac").bold().fg(ACCENT), title);
+    frame.render_widget(Line::from(" btpipe").bold().fg(ACCENT), title);
 
     if summary.width >= 26 {
         let options = app

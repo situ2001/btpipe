@@ -5,13 +5,13 @@
 	<key>CFBundleDevelopmentRegion</key>
 	<string>en</string>
 	<key>CFBundleExecutable</key>
-	<string>LDACMacOutput</string>
+	<string>BTPipeOutput</string>
 	<key>CFBundleIdentifier</key>
-	<string>dev.ldac-mac.output.driver</string>
+	<string>dev.btpipe.output.driver</string>
 	<key>CFBundleInfoDictionaryVersion</key>
 	<string>6.0</string>
 	<key>CFBundleName</key>
-	<string>ldac-mac Output</string>
+	<string>btpipe Output</string>
 	<key>CFBundlePackageType</key>
 	<string>BNDL</string>
 	<key>CFBundleShortVersionString</key>
@@ -20,14 +20,14 @@
 	<string>1</string>
 	<key>CFPlugInFactories</key>
 	<dict>
-		<key>78C56B45-FCCB-4569-A238-4CD7B97A3EC8</key>
-		<string>LDACMacOutput_Create</string>
+		<key>A4F8C3D2-6E1B-4B90-9C24-3D7F1E8B5A12</key>
+		<string>BTPipeOutput_Create</string>
 	</dict>
 	<key>CFPlugInTypes</key>
 	<dict>
 		<key>443ABAB8-E7B3-491A-B985-BEB9187030DB</key>
 		<array>
-			<string>78C56B45-FCCB-4569-A238-4CD7B97A3EC8</string>
+			<string>A4F8C3D2-6E1B-4B90-9C24-3D7F1E8B5A12</string>
 		</array>
 	</dict>
 </dict>

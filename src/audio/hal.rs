@@ -97,7 +97,7 @@ fn device() -> Option<AudioObjectID> {
 fn driver_missing() -> io::Error {
     io::Error::new(
         io::ErrorKind::NotFound,
-        "ldac-mac Output driver is not loaded; install LDACMacOutput.driver, then run sudo killall coreaudiod",
+        "btpipe Output driver is not loaded; install BTPipeOutput.driver, then run sudo killall coreaudiod",
     )
 }
 
@@ -204,7 +204,7 @@ struct Heartbeat {
 
 impl Heartbeat {
     fn start(driver: AudioObjectID) -> Self {
-        let queue = DispatchQueue::new("dev.ldac-mac.hal-reader", None);
+        let queue = DispatchQueue::new("dev.btpipe.hal-reader", None);
         // SAFETY: A timer source takes zero handle and mask and targets this serial queue.
         let timer = unsafe {
             DispatchSource::new(
@@ -307,7 +307,7 @@ impl HalInput {
     pub(super) fn open(auto_output: bool) -> io::Result<Self> {
         let driver = driver().ok_or_else(driver_missing)?;
         set_reader_active(driver, true)
-            .map_err(|status| status_error("publish ldac-mac Output", status))?;
+            .map_err(|status| status_error("publish btpipe Output", status))?;
         let lease = ReaderLease(driver);
 
         // coreaudiod publishes the device asynchronously after the first lease.
@@ -319,7 +319,7 @@ impl HalInput {
             let now = Instant::now();
             if now >= deadline {
                 return Err(io::Error::other(
-                    "coreaudiod did not publish ldac-mac Output",
+                    "coreaudiod did not publish btpipe Output",
                 ));
             }
             crate::run_loop::wait_until(deadline.min(now + Duration::from_millis(50)));
@@ -600,7 +600,7 @@ impl HalVolume {
             return Err(UNSPECIFIED);
         }
 
-        let queue = DispatchQueue::new("dev.ldac-mac.hal-volume", None);
+        let queue = DispatchQueue::new("dev.btpipe.hal-volume", None);
         let listener: VolumeListener = RcBlock::new(move |_, _| notify_volume(&notifier));
         // SAFETY: Core Audio retains the listener and queue. The listener owns its socket.
         check(unsafe {
