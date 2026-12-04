@@ -1,0 +1,33 @@
+[package]
+name = "ldac-mac-hal"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[lib]
+crate-type = ["staticlib"]
+
+[dependencies]
+coreaudio-sys = { version = "0.2.18", default-features = false, features = ["core_audio", "audio_server_plugin"] }
+hal-protocol = { path = "../hal-protocol" }
+mach2 = "0.7"
+
+[profile.release]
+panic = "abort"
+
+[lints.clippy]
+all = { level = "deny", priority = -1 }
+unwrap_used = "deny"
+expect_used = "deny"
+uninlined_format_args = "deny"
+needless_pass_by_value = "deny"
+redundant_clone = "deny"
+allow_attributes_without_reason = "deny"
+unnecessary_wraps = "deny"
+unused_async = "deny"
+match_same_arms = "deny"
+fn_params_excessive_bools = "deny"
+undocumented_unsafe_blocks = "deny"
+excessive_nesting = "deny"
+similar_names = "deny"
+min_ident_chars = "deny"

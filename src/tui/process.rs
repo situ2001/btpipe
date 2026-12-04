@@ -1,0 +1,167 @@
+use super::protocol::Event;
+use crate::{
+    audio::capture::Input,
+    bluetooth::Backend,
+    playback::{BitrateMode, StreamConfig},
+};
+use clap::ValueEnum;
+use std::{
+    env,
+    io::{self, BufRead, BufReader, Write},
+    process::{Child, Command, ExitStatus, Stdio},
+    sync::mpsc::{self, Receiver, TryRecvError},
+    thread,
+};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Operation {
+    Probe,
+    Test,
+    Stream,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct Options {
+    pub(super) backend: Backend,
+    pub(super) input: Input,
+    pub(super) stream: StreamConfig,
+    pub(super) follow_rate: bool,
+    pub(super) auto_output: bool,
+}
+
+impl Options {
+    pub(super) fn uses_takeover(self) -> bool {
+        matches!(self.backend, Backend::ClassicXpc { takeover: true })
+    }
+}
+
+pub(super) enum Update {
+    Event(Event),
+    Finished(ExitStatus),
+}
+
+pub(super) struct Worker {
+    child: Child,
+    events: Receiver<io::Result<Event>>,
+}
+
+impl Worker {
+    pub(super) fn start(operation: Operation, address: &str, options: Options) -> io::Result<Self> {
+        let mut command = Command::new(env::current_exe()?);
+        command.arg("--tui-events").arg(match operation {
+            Operation::Probe => "probe",
+            Operation::Test => "test",
+            Operation::Stream => "stream",
+        });
+        if let Backend::ClassicXpc { takeover } = options.backend {
+            command.arg("--xpc");
+            if takeover {
+                command.arg("--takeover");
+            }
+        }
+        if operation == Operation::Stream {
+            command.arg("--input").arg(match options.input {
+                Input::Hal => "hal",
+                Input::Tap => "tap",
+            });
+            let bitrate = match options.stream.bitrate {
+                BitrateMode::Auto => "auto".to_owned(),
+                BitrateMode::AutoMin(floor) => {
+                    format!("auto:{}", floor.kbps_at(options.stream.sample_rate))
+                }
+                BitrateMode::Fixed(bitrate) => {
+                    bitrate.kbps_at(options.stream.sample_rate).to_string()
+                }
+            };
+            let Some(depth) = options.stream.bit_depth.to_possible_value() else {
+                unreachable!("all PCM formats have CLI values");
+            };
+            let Some(channel_mode) = options.stream.channel_mode.to_possible_value() else {
+                unreachable!("all channel modes have CLI values");
+            };
+            let Some(eq) = options.stream.eq.to_possible_value() else {
+                unreachable!("all EQ presets have CLI values");
+            };
+            let Some(crossfeed) = options.stream.crossfeed.to_possible_value() else {
+                unreachable!("all crossfeed modes have CLI values");
+            };
+            command
+                .arg("--sample-rate")
+                .arg(options.stream.sample_rate.hz().to_string());
+            command.arg("--bit-depth").arg(depth.get_name());
+            command.arg("--bitrate").arg(bitrate);
+            command.arg("--channel-mode").arg(channel_mode.get_name());
+            command.arg("--eq").arg(eq.get_name());
+            command.arg("--crossfeed").arg(crossfeed.get_name());
+            if options.follow_rate {
+                command.arg("--follow-rate");
+            }
+            if options.auto_output {
+                command.arg("--auto-output");
+            }
+        }
+        let mut child = command
+            .arg("--")
+            .arg(address)
+            .stdin(if operation == Operation::Stream {
+                Stdio::piped()
+            } else {
+                Stdio::null()
+            })
+            .stderr(Stdio::null())
+            .stdout(Stdio::piped())
+            .spawn()?;
+        let stdout = child.stdout.take();
+        let (sender, events) = mpsc::channel();
+        let worker = Self { child, events };
+        thread::Builder::new().spawn(move || {
+            let Some(stdout) = stdout else {
+                panic!("the worker was spawned with piped stdout");
+            };
+            for line in BufReader::new(stdout).lines() {
+                let event =
+                    line.and_then(|line| serde_json::from_str(&line).map_err(io::Error::from));
+                if sender.send(event).is_err() {
+                    break;
+                }
+            }
+        })?;
+        Ok(worker)
+    }
+
+    pub(super) fn configure(&mut self, config: StreamConfig) -> io::Result<()> {
+        let Some(input) = self.child.stdin.as_mut() else {
+            unreachable!("only stream workers receive settings");
+        };
+        serde_json::to_writer(&mut *input, &config)?;
+        input.write_all(b"\n")
+    }
+
+    pub(super) fn poll(&mut self) -> io::Result<Option<Update>> {
+        match self.events.try_recv() {
+            Ok(event) => event.map(|event| Some(Update::Event(event))),
+            Err(TryRecvError::Empty) => Ok(None),
+            Err(TryRecvError::Disconnected) => Ok(self.child.try_wait()?.map(Update::Finished)),
+        }
+    }
+
+    pub(super) fn stop(&mut self) -> io::Result<()> {
+        if self.child.try_wait()?.is_none() {
+            // SAFETY: An unreaped Child owns this PID, so it cannot have been reused.
+            if unsafe { libc::kill(self.child.id().cast_signed(), libc::SIGTERM) } != 0 {
+                let error = io::Error::last_os_error();
+                if error.raw_os_error() != Some(libc::ESRCH) {
+                    return Err(error);
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Drop for Worker {
+    fn drop(&mut self) {
+        let _ = self.stop();
+        let _ = self.child.wait();
+    }
+}

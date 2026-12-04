@@ -1,0 +1,34 @@
+--- a/src/ldacBT_api.c
++++ b/src/ldacBT_api.c
+@@ -141,5 +141,9 @@
+         return LDACBT_E_FAIL;
+     }
+-    if( (hLdacBT->error_code_api = ldacBT_assert_eqmid( eqmid )) != LDACBT_ERR_NONE ){
++    /* ldac-mac: allow fixed encoder startup at any preset in the 2-DH5 table.
++     * The runtime setter validates presets against the same table. */
++    pCfg = ldacBT_get_config( eqmid, _2_DH5 );
++    if( pCfg == NULL ){
++        hLdacBT->error_code_api = LDACBT_ERR_ILL_EQMID;
+         return LDACBT_E_FAIL;
+     }
+@@ -219,6 +223,4 @@
+     /* Set Parameters by Encode Quality Mode Index */
+     hLdacBT->eqmid = eqmid;
+-    /* get frame_length of EQMID */
+-    pCfg = ldacBT_get_config( hLdacBT->eqmid, hLdacBT->tx.pkt_type );
+     /* set frame_length */
+     hLdacBT->frmlen_tx = hLdacBT->pcm.ch * pCfg->frmlen_1ch;
+@@ -299,7 +301,9 @@
+-    if( (hLdacBT->error_code_api = ldacBT_assert_eqmid( eqmid )) != LDACBT_ERR_NONE ){
++    if( ldacBT_get_config( eqmid, hLdacBT->tx.pkt_type ) == NULL ){
++        hLdacBT->error_code_api = LDACBT_ERR_ILL_EQMID;
+         return LDACBT_E_FAIL; /* fatal */
+     }
++    hLdacBT->error_code_api = LDACBT_ERR_NONE;
+-	ldacBT_set_eqmid_core( hLdacBT, eqmid );
++    ldacBT_set_eqmid_core( hLdacBT, eqmid );
+-
+-	return LDACBT_S_OK;
++
++    return LDACBT_S_OK;
+ }

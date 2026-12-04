@@ -1,0 +1,81 @@
+name: Homebrew bottle
+
+on:
+  push:
+    paths:
+      - .github/workflows/homebrew.yml
+      - Formula/ldac-mac.rb
+      - Bottles/**
+  pull_request:
+    paths:
+      - .github/workflows/homebrew.yml
+      - Formula/ldac-mac.rb
+      - Bottles/**
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  HOMEBREW_NO_AUTO_UPDATE: '1'
+  HOMEBREW_NO_ANALYTICS: '1'
+  HOMEBREW_NO_INSTALL_CLEANUP: '1'
+
+jobs:
+  build-bottle:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - name: Build formula and create bottle
+        shell: bash
+        env:
+          HOMEBREW_GITHUB_API_TOKEN: ${{ github.token }}
+        run: |
+          formula=situ2001/ldac-mac/ldac-mac
+          brew --version
+          GH_TOKEN="$HOMEBREW_GITHUB_API_TOKEN" gh auth setup-git --hostname github.com
+          brew tap situ2001/ldac-mac "$GITHUB_WORKSPACE"
+          brew install --build-bottle "$formula"
+          mkdir bottle-output
+          cd bottle-output
+          brew bottle --json "$formula"
+          # Homebrew requests the URL filename rather than the local build filename.
+          jq -r '.[].bottle.tags[] | [.local_filename, .filename] | @tsv' ./*.json |
+            while IFS=$'\t' read -r local_name url_name; do
+              cp "$local_name" "$url_name"
+            done
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ldac-mac-homebrew-bottle
+          path: bottle-output/
+          if-no-files-found: error
+
+  install-bottle:
+    name: Install on ${{ matrix.runner }}
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      matrix:
+        runner: [macos-15, macos-26]
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - name: Install from the tap and launch the CLI
+        shell: bash
+        run: |
+          formula=situ2001/ldac-mac/ldac-mac
+          gatekeeper=$(/usr/sbin/spctl --status)
+          printf 'Gatekeeper before installation: %s\n' "$gatekeeper"
+          test "$gatekeeper" = 'assessments enabled'
+          brew tap situ2001/ldac-mac "$GITHUB_WORKSPACE"
+          brew install "$formula"
+          prefix=$(brew --prefix "$formula")
+          jq -e '.poured_from_bottle == true' "$prefix/INSTALL_RECEIPT.json"
+          codesign --verify --strict --verbose=2 "$prefix/bin/ldac-mac"
+          codesign --display --verbose=2 "$prefix/bin/ldac-mac" 2>&1 | grep -Fx 'Signature=adhoc'
+          ldac-mac --help
