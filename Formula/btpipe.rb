@@ -2,7 +2,7 @@ class Btpipe < Formula
   desc "Stream macOS system audio to Bluetooth headsets over custom codecs"
   homepage "https://github.com/situ2001/btpipe"
   url "https://github.com/situ2001/btpipe.git",
-      revision: "7b3e4ded2d82720b2e971aa21b566fcc095e3196"
+      revision: "330700097ebbf7405a7a0acb4665d405e625c1c9"
   version "0.2.0"
 
   depends_on "rust" => :build
