@@ -42,21 +42,18 @@ jobs:
           repository: situ2001/homebrew-tap
           ref: ${{ inputs.tap_ref || 'main' }}
           path: homebrew-tap
-          ssh-key: ${{ secrets.HOMEBREW_TAP_READ_KEY }}
           persist-credentials: false
 
       - name: Build formula and create bottle
         id: build
         shell: bash
         env:
-          HOMEBREW_GITHUB_API_TOKEN: ${{ github.token }}
           SOURCE_SHA: ${{ inputs.source_sha || github.sha }}
           PUBLISH: ${{ github.event_name == 'push' || inputs.publish }}
         run: |
           if [[ "$PUBLISH" == true ]]; then
             git merge-base --is-ancestor "$SOURCE_SHA" origin/main
           fi
-          GH_TOKEN="$HOMEBREW_GITHUB_API_TOKEN" gh auth setup-git --hostname github.com
           tap_base=$(git -C homebrew-tap rev-parse HEAD)
           python3 scripts/build-homebrew-bottle.py homebrew-tap "$SOURCE_SHA" bottle-output
           if [[ -f bottle-output/update/Formula/btpipe.rb ]]; then

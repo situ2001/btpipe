@@ -49,3 +49,5 @@ RUST_LOG=btpipe=trace cargo run --release -- stream --xpc --takeover 'Your heads
 Updates to `main` run **Homebrew bottle** using the Formula in [situ2001/homebrew-tap](https://github.com/situ2001/homebrew-tap). The workflow pins the source commit, builds a bottle, and pushes the updated Formula and archive together to a tap branch. The tap opens a PR after verifying that the bottle installs on macOS 15 and 26.
 
 To try a Formula change, run **Homebrew bottle** with the tap branch as `tap_ref` and download the `btpipe-homebrew-bottle` artifact. Enable `publish` to send the result to the tap. Publication requires a source commit on `main`.
+
+Both repositories must be public for the build. The submit job uses the tap's write-enabled deploy key stored as `HOMEBREW_TAP_WRITE_KEY` in `btpipe`.
