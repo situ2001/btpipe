@@ -5,7 +5,6 @@ pub const DEVICE_UID: &CStr = c"dev.btpipe.output.device";
 
 // A reader renews or releases its lease with a nonzero or zero CFNumber.
 pub const READER_LEASE: u32 = u32::from_be_bytes(*b"aptc");
-pub const READER_HEARTBEAT_NS: u64 = 2_000_000_000;
 
 // The qualifier is a signed CFNumber sample cursor. The returned CFData
 // contains a ChunkHeader followed by interleaved native f32 samples.
@@ -27,13 +26,11 @@ pub struct ChunkHeader {
 
 pub const HARDWARE_VOLUME_PROPERTY: u32 = u32::from_be_bytes(*b"ldhv");
 pub const VOLUME_CHANGED: i32 = u32::from_be_bytes(*b"ldvc") as i32;
-pub const MAX_HARDWARE_VOLUME: i32 = 127;
 pub const RELEASE_HARDWARE_VOLUME: i32 = -1;
 
 // Custom property on the plugin object: CFNumber (i32) output latency in tenths of a ms.
 // Zero restores the driver's default latency (250 ms).
 pub const OUTPUT_LATENCY_TENTHS_MS: u32 = u32::from_be_bytes(*b"ldlt");
-pub const DEFAULT_LATENCY_TENTHS_MS: i32 = 2_500;
 
 // The commit returns VOLUME_CHANGED if the standard scalar has changed.
 // RELEASE_HARDWARE_VOLUME ignores expected_scalar and restores software volume.

@@ -1,4 +1,4 @@
-use hal_protocol::{CHANNELS, ChunkHeader, FRAME_BYTES, MAX_CHUNK_FRAMES, SAMPLE_RATE};
+use crate::hal_protocol::{CHANNELS, ChunkHeader, FRAME_BYTES, MAX_CHUNK_FRAMES, SAMPLE_RATE};
 use std::sync::atomic::{
     AtomicU64,
     Ordering::{Acquire, Relaxed, Release},

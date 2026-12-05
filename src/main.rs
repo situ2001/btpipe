@@ -1,6 +1,7 @@
 mod audio;
 mod bluetooth;
 mod cli;
+mod hal_protocol;
 mod keyboards;
 mod playback;
 mod run_loop;

@@ -6,6 +6,8 @@ Stream macOS system audio to paired Bluetooth headsets (currently over LDAC) usi
 
 Requires an Apple Silicon Mac (macOS 15 or later for the Homebrew bottle) and a paired LDAC-capable headset. Enable LDAC in your headset's companion app if needed.
 
+### Homebrew
+
 Configure Git access to [situ2001/homebrew-tap](https://github.com/situ2001/homebrew-tap), then install:
 
 ```sh
@@ -14,6 +16,17 @@ btpipe
 ```
 
 The Homebrew bottle includes `btpipe` and the **btpipe Output** Core Audio HAL driver.
+
+### Cargo
+
+Install Rust and the Xcode Command Line Tools, then run the following commands.
+
+```sh
+cargo install --locked btpipe
+btpipe
+```
+
+Cargo compiles `btpipe` and embeds the Core Audio HAL driver in the executable.
 
 ## Usage
 
@@ -28,11 +41,7 @@ Grant Bluetooth access if macOS prompts (and System Audio Recording access when 
 ## Uninstall
 
 1. Stop streaming, open **More actions → HAL driver → Uninstall driver**, and authorize the Core Audio restart.
-2. Remove the Homebrew package:
-
-```sh
-brew uninstall btpipe
-```
+2. Remove `btpipe` with `brew uninstall btpipe` or `cargo uninstall btpipe`, depending on how you installed it.
 
 ## Development & license
 

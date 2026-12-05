@@ -10,16 +10,16 @@ Guide for building `btpipe` from source, running checks, and updating the Homebr
 
 ## Build from source
 
-Initialize the `libldac` submodule and build the Core Audio HAL driver bundle:
+Initialize the `libldac` submodule and build `btpipe`:
 
 ```sh
 git submodule update --init -- vendor/libldac
-bash scripts/build-hal.sh
+cargo build --release --locked
 ```
 
-`scripts/build-hal.sh` compiles `driver/` and writes `target/hal/BTPipeOutput.driver` (ad-hoc signed). Running `btpipe` from the checkout automatically discovers `target/hal/BTPipeOutput.driver` for in-TUI install and update prompts.
+Cargo builds and signs the Core Audio HAL driver and embeds the bundle in `btpipe`. Install the binary with `cargo install --path . --locked`.
 
-Run the TUI or CLI directly with Cargo:
+Before running `stream` with the default HAL input, launch the TUI with `cargo run --release` and install the driver from **More actions → HAL driver**.
 
 ```sh
 cargo run --release
@@ -28,23 +28,13 @@ cargo run --release -- stream --xpc --takeover 'Your headset'
 cargo run --release -- test --xpc --takeover 'Your headset'
 ```
 
-To install or remove the HAL driver manually outside the TUI:
-
-```sh
-sudo ditto target/hal/BTPipeOutput.driver /Library/Audio/Plug-Ins/HAL/BTPipeOutput.driver
-sudo killall coreaudiod
-```
-
-```sh
-sudo rm -rf /Library/Audio/Plug-Ins/HAL/BTPipeOutput.driver
-sudo killall coreaudiod
-```
+`cargo package --locked` builds from the extracted `.crate` to verify that the package contains the sources for both the CLI and the HAL driver.
 
 ## Verification & logging
 
 ```sh
 cargo clippy --all-targets -- -D warnings
-cargo clippy --manifest-path driver/Cargo.toml --all-targets -- -D warnings
+bash scripts/build-hal.sh clippy
 cargo test
 ```
 

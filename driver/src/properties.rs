@@ -4,6 +4,12 @@ use super::{
     VOLUME_SCALAR_BITS, current_sample_rate, driver_ref, host_ticks, lock_driver_state, notify,
     reader_is_active, request_sample_rate_change, update_leases,
 };
+use crate::DEFAULT_LATENCY_TENTHS_MS;
+use crate::hal_protocol::{
+    CHANNELS, ChunkHeader, DEVICE_UID as OUTPUT_DEVICE_UID, DRIVER_BUNDLE_ID as PLUGIN_BUNDLE_ID,
+    FRAME_BYTES, HARDWARE_VOLUME_PROPERTY, HardwareVolumeUpdate, OUTPUT_LATENCY_TENTHS_MS,
+    PCM_CHUNK, READER_LEASE, RELEASE_HARDWARE_VOLUME, SUPPORTED_SAMPLE_RATES, VOLUME_CHANGED,
+};
 use crate::pcm::RING_FRAMES;
 use coreaudio_sys::{
     AudioChannelDescription, AudioChannelLayout, AudioObjectID, AudioObjectPropertyAddress,
@@ -67,12 +73,6 @@ use coreaudio_sys::{
     kAudioVolumeControlClassID as VOLUME_CONTROL_CLASS, kCFNumberIntType, kCFNumberSInt64Type,
     kCFStringEncodingUTF8, pid_t,
 };
-use hal_protocol::{
-    CHANNELS, ChunkHeader, DEFAULT_LATENCY_TENTHS_MS, DEVICE_UID as OUTPUT_DEVICE_UID,
-    DRIVER_BUNDLE_ID as PLUGIN_BUNDLE_ID, FRAME_BYTES, HARDWARE_VOLUME_PROPERTY,
-    HardwareVolumeUpdate, MAX_HARDWARE_VOLUME, OUTPUT_LATENCY_TENTHS_MS, PCM_CHUNK, READER_LEASE,
-    RELEASE_HARDWARE_VOLUME, SUPPORTED_SAMPLE_RATES, VOLUME_CHANGED,
-};
 use std::{
     ffi::{CStr, c_void},
     ptr::{null, null_mut},
@@ -87,6 +87,7 @@ const UNSUPPORTED_FORMAT: OSStatus = kAudioDeviceUnsupportedFormatError as OSSta
 const DEVICE_NAME: &CStr = c"btpipe Output";
 const MANUFACTURER_NAME: &CStr = c"btpipe";
 const OUTPUT_MODEL_UID: &CStr = c"dev.btpipe.model";
+const MAX_HARDWARE_VOLUME: i32 = 127;
 
 const PLUGIN_CUSTOM_PROPERTIES: &[AudioServerPlugInCustomPropertyInfo] = &[
     AudioServerPlugInCustomPropertyInfo {
