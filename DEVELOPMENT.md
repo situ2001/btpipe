@@ -58,5 +58,5 @@ RUST_LOG=btpipe=trace cargo run --release -- stream --xpc --takeover 'Your heads
 
 1. In [situ2001/homebrew-tap](https://github.com/situ2001/homebrew-tap), update the source revision, version, and build steps in `Formula/btpipe.rb` on a branch.
 2. Run the **Homebrew bottle** workflow in `btpipe` with that tap branch as `tap_ref`.
-3. Download `btpipe-homebrew-bottle`. Copy the archive to `Bottles/` using the `filename` in the generated JSON and update the formula's `bottle do` block from the same JSON.
+3. Download `btpipe-homebrew-bottle`. Copy the archive to `Bottles/` using the `filename` in the generated JSON. Update the bottle tag, cellar, rebuild number, and checksum in the formula from the same JSON.
 4. Commit the formula and bottle together in `homebrew-tap`. Its workflow checks installation on macOS 15 and 26.
