@@ -79,9 +79,6 @@ impl Worker {
             let Some(channel_mode) = options.stream.channel_mode.to_possible_value() else {
                 unreachable!("all channel modes have CLI values");
             };
-            let Some(eq) = options.stream.eq.to_possible_value() else {
-                unreachable!("all EQ presets have CLI values");
-            };
             let Some(crossfeed) = options.stream.crossfeed.to_possible_value() else {
                 unreachable!("all crossfeed modes have CLI values");
             };
@@ -91,7 +88,6 @@ impl Worker {
             command.arg("--bit-depth").arg(depth.get_name());
             command.arg("--bitrate").arg(bitrate);
             command.arg("--channel-mode").arg(channel_mode.get_name());
-            command.arg("--eq").arg(eq.get_name());
             command.arg("--crossfeed").arg(crossfeed.get_name());
             if options.follow_rate {
                 command.arg("--follow-rate");

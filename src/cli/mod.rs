@@ -3,7 +3,7 @@ mod logging;
 use crate::{
     audio::{
         capture::Input,
-        dsp::{CrossfeedMode, EqPreset, load_autoeq_file},
+        dsp::CrossfeedMode,
         encoder::{BitDepth, Bitrate, ChannelMode, SampleRate},
     },
     bluetooth::{self, Backend, avdtp::Session},
@@ -14,7 +14,7 @@ use crate::{
     },
 };
 use clap::{Args, Parser, Subcommand};
-use std::{io, path::PathBuf, process::ExitCode, str::FromStr};
+use std::{io, process::ExitCode, str::FromStr};
 
 #[derive(Parser)]
 #[command(
@@ -67,12 +67,6 @@ enum Command {
         /// LDAC channel mode
         #[arg(long, value_enum, default_value = "stereo")]
         channel_mode: ChannelMode,
-        /// Built-in Parametric EQ preset
-        #[arg(long, value_enum, default_value = "off")]
-        eq: EqPreset,
-        /// Path to an EqualizerAPO / AutoEq ParametricEQ.txt file
-        #[arg(long, value_name = "PATH")]
-        eq_file: Option<PathBuf>,
         /// Headphone crossfeed mode
         #[arg(long, value_enum, default_value = "off")]
         crossfeed: CrossfeedMode,
@@ -165,15 +159,12 @@ fn execute(command: Command, tui_worker: bool, report: &mut dyn FnMut(Event)) ->
             bit_depth,
             bitrate,
             channel_mode,
-            eq,
-            eq_file,
             crossfeed,
             follow_rate,
             auto_output,
             headset,
         } => {
             let bitrate = bitrate.for_rate(sample_rate).map_err(io::Error::other)?;
-            let custom_eq = eq_file.as_deref().map(load_autoeq_file).transpose()?;
             playback::stream_system_audio(
                 &headset,
                 bluetooth.backend(),
@@ -184,12 +175,10 @@ fn execute(command: Command, tui_worker: bool, report: &mut dyn FnMut(Event)) ->
                         bit_depth,
                         bitrate,
                         channel_mode,
-                        eq,
                         crossfeed,
                     },
                     follow_rate,
                     auto_output,
-                    custom_eq,
                 },
                 &protocol::controls(tui_worker)?,
                 &mut |event| report(Event::Playback(event)),

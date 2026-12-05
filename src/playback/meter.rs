@@ -1,10 +1,9 @@
 use super::spectrum::{SPECTRUM_BANDS, SpectrumAnalyzer};
 use crate::audio::encoder::PcmBlock;
 use serde::{Deserialize, Serialize};
-use std::time::{Duration, Instant};
 
 pub(crate) const FLOOR_DB: f32 = -60.0;
-const EMIT_INTERVAL: Duration = Duration::from_millis(50);
+const EMIT_RATE_HZ: u32 = 20;
 
 #[derive(Clone, Copy, Debug, PartialEq, Deserialize, Serialize)]
 pub(crate) struct LevelReading {
@@ -44,7 +43,6 @@ pub(super) struct LevelMeter {
     right_sum_sq: f64,
     frames: u32,
     clipped: u32,
-    next_emit: Option<Instant>,
     spectrum: SpectrumAnalyzer,
 }
 
@@ -57,14 +55,12 @@ impl LevelMeter {
             right_sum_sq: 0.0,
             frames: 0,
             clipped: 0,
-            next_emit: None,
             spectrum: SpectrumAnalyzer::new(),
         }
     }
 
     pub(super) fn reset(&mut self) {
         self.clear_window();
-        self.next_emit = None;
         self.spectrum.reset();
     }
 
@@ -72,7 +68,6 @@ impl LevelMeter {
         &mut self,
         block: &PcmBlock,
         sample_rate_hz: u32,
-        now: Instant,
     ) -> Option<LevelReading> {
         self.spectrum.push(block);
         let (frames, _) = block.as_chunks::<2>();
@@ -86,16 +81,9 @@ impl LevelMeter {
         }
         self.frames += frames.len() as u32;
 
-        let due = *self.next_emit.get_or_insert(now + EMIT_INTERVAL);
-        if now < due {
+        if self.frames < window_frames(sample_rate_hz) {
             return None;
         }
-        let next = due + EMIT_INTERVAL;
-        self.next_emit = Some(if next <= now {
-            now + EMIT_INTERVAL
-        } else {
-            next
-        });
         let count = f64::from(self.frames.max(1));
         let (spectrum_db, ultrasonic_db) = self.spectrum.compute(sample_rate_hz);
         let reading = LevelReading {
@@ -119,6 +107,10 @@ impl LevelMeter {
         self.frames = 0;
         self.clipped = 0;
     }
+}
+
+fn window_frames(sample_rate_hz: u32) -> u32 {
+    (sample_rate_hz / EMIT_RATE_HZ).max(1)
 }
 
 fn sample_amplitude(sample: f32, clipped: &mut u32) -> f32 {
@@ -150,7 +142,6 @@ mod tests {
     #[test]
     fn measures_stereo_peak_rms_and_clip_count() {
         let mut meter = LevelMeter::new();
-        let start = Instant::now();
         let mut block = [0.0; SAMPLES_PER_BLOCK];
         for frame in block.as_chunks_mut::<2>().0 {
             frame[0] = 0.5;
@@ -159,13 +150,16 @@ mod tests {
         block[1] = 1.5;
         block[3] = f32::NAN;
 
-        assert!(meter.observe(&block, 48_000, start).is_none());
-        let Some(reading) = meter.observe(&block, 48_000, start + EMIT_INTERVAL) else {
-            panic!("expected level reading once emit interval elapses");
+        // 48 kHz / 20 Hz = 2400 frames; 18 * 128 = 2304 < 2400, 19th block emits.
+        for _ in 0..18 {
+            assert!(meter.observe(&block, 48_000).is_none());
+        }
+        let Some(reading) = meter.observe(&block, 48_000) else {
+            panic!("expected level reading once frame window completes");
         };
         assert!((reading.left_peak_db - (-6.02)).abs() < 0.05);
         assert!((reading.left_rms_db - (-6.02)).abs() < 0.05);
         assert!((reading.right_peak_db - 0.0).abs() < 0.01);
-        assert_eq!(reading.clipped, 4);
+        assert_eq!(reading.clipped, 19 * 2);
     }
 }

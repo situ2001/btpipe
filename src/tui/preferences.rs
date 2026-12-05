@@ -90,7 +90,7 @@ mod tests {
     use super::*;
     use crate::{
         audio::{
-            dsp::{CrossfeedMode, EqPreset},
+            dsp::CrossfeedMode,
             encoder::{BitDepth, Bitrate, ChannelMode, SampleRate},
         },
         playback::BitrateMode,
@@ -104,7 +104,6 @@ mod tests {
             bit_depth: BitDepth::Float32,
             bitrate: BitrateMode::Fixed(Bitrate::from_kbps(990).unwrap_or(Bitrate::DEFAULT)),
             channel_mode: ChannelMode::DualChannel,
-            eq: EqPreset::Wh1000xm5,
             crossfeed: CrossfeedMode::Bs2b,
         };
         let compact = StreamConfig {
