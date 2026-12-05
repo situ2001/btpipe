@@ -2,7 +2,7 @@
 name = "btpipe"
 version = "0.2.0"
 edition = "2024"
-publish = false
+license = "Apache-2.0"
 description = "Stream macOS system audio to Bluetooth headsets over custom codecs"
 repository = "https://github.com/situ2001/btpipe"
 include = [
@@ -10,6 +10,7 @@ include = [
     "/DEVELOPMENT.md",
     "/driver",
     "/Info.plist",
+    "/LICENSE",
     "/README.md",
     "/scripts/build-hal.sh",
     "/src",
