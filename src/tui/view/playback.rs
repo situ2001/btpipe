@@ -251,6 +251,9 @@ fn level_meter_lines(meter: &MeterState, inner_width: u16) -> Vec<Line<'static>>
     vec![left_line, right_line]
 }
 
+const METER_YELLOW_DB: f32 = -12.0;
+const METER_RED_DB: f32 = -1.0;
+
 fn render_meter_channel(
     label: &str,
     channel: &str,
@@ -289,9 +292,9 @@ fn render_meter_channel(
     } else {
         format!("{peak_db:>5.1} dB")
     };
-    let readout_color = if peak_db >= -3.0 {
+    let readout_color = if peak_db >= METER_RED_DB {
         Color::LightRed
-    } else if peak_db >= -12.0 {
+    } else if peak_db >= METER_YELLOW_DB {
         Color::Yellow
     } else {
         Color::Gray
@@ -313,9 +316,9 @@ fn db_to_cells(db: f32, width: usize) -> usize {
 
 fn meter_cell_color(cell: usize, width: usize) -> Color {
     let db = FLOOR_DB + ((cell + 1) as f32 / width as f32) * -FLOOR_DB;
-    if db >= -3.0 {
+    if db >= METER_RED_DB {
         Color::LightRed
-    } else if db >= -12.0 {
+    } else if db >= METER_YELLOW_DB {
         Color::Yellow
     } else {
         Color::Green
@@ -440,5 +443,17 @@ mod tests {
         assert!(right_text.contains("CLIP 3"));
         assert!(left_text.chars().count() <= 50);
         assert!(right_text.chars().count() <= 50);
+    }
+
+    #[test]
+    fn level_meter_reserves_red_zone_for_near_full_scale() {
+        assert_eq!(meter_cell_color(21, 24), Color::Yellow);
+        assert_eq!(meter_cell_color(22, 24), Color::Yellow);
+        assert_eq!(meter_cell_color(23, 24), Color::LightRed);
+
+        let yellow_line = render_meter_channel("Level", "L", -10.0, -2.0, -2.0, 24, None);
+        let red_line = render_meter_channel("Level", "L", -8.0, -0.5, -0.5, 24, None);
+        assert_eq!(yellow_line.spans.last().and_then(|span| span.style.fg), Some(Color::Yellow));
+        assert_eq!(red_line.spans.last().and_then(|span| span.style.fg), Some(Color::LightRed));
     }
 }
