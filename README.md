@@ -46,4 +46,5 @@ Grant Bluetooth access if macOS prompts (and System Audio Recording access when 
 ## Development & license
 
 - Building from source, testing, and updating Homebrew bottles: [DEVELOPMENT.md](DEVELOPMENT.md)
+- btpipe is licensed under [Apache 2.0](LICENSE).
 - Third-party code: uses [AOSP libldac 2.0.2](https://android.googlesource.com/platform/external/libldac/+/eeee1a3f5f8df1282e3a6d297085885fd886737b) under Apache 2.0.
