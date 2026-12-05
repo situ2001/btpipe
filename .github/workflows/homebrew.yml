@@ -1,13 +1,21 @@
 name: Homebrew bottle
 
 on:
+  push:
+    branches: [main]
   workflow_dispatch:
     inputs:
       tap_ref:
-        description: Branch or commit in situ2001/homebrew-tap
+        description: Tap branch or SHA containing the Formula to build
         default: main
-        required: true
         type: string
+      source_sha:
+        description: Source commit to build (defaults to the workflow commit)
+        type: string
+      publish:
+        description: Send the update to the tap after a successful build
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -20,35 +28,77 @@ env:
 jobs:
   build-bottle:
     runs-on: macos-15
+    outputs:
+      tap_base: ${{ steps.build.outputs.tap_base }}
+      source_sha: ${{ steps.build.outputs.source_sha }}
     steps:
       - uses: actions/checkout@v6
         with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - uses: actions/checkout@v6
+        with:
           repository: situ2001/homebrew-tap
-          ref: ${{ inputs.tap_ref }}
-          ssh-key: ${{ secrets.HOMEBREW_TAP_READ_KEY }}
+          ref: ${{ inputs.tap_ref || 'main' }}
+          path: homebrew-tap
           persist-credentials: false
 
       - name: Build formula and create bottle
+        id: build
         shell: bash
         env:
-          HOMEBREW_GITHUB_API_TOKEN: ${{ github.token }}
+          SOURCE_SHA: ${{ inputs.source_sha || github.sha }}
+          PUBLISH: ${{ github.event_name == 'push' || inputs.publish }}
         run: |
-          formula=situ2001/tap/btpipe
-          brew --version
-          GH_TOKEN="$HOMEBREW_GITHUB_API_TOKEN" gh auth setup-git --hostname github.com
-          brew tap situ2001/tap "$GITHUB_WORKSPACE"
-          brew install --build-bottle "$formula"
-          mkdir bottle-output
-          cd bottle-output
-          brew bottle --json "$formula"
-          # Homebrew requests the URL filename rather than the local build filename.
-          jq -r '.[].bottle.tags[] | [.local_filename, .filename] | @tsv' ./*.json |
-            while IFS=$'\t' read -r local_name url_name; do
-              cp "$local_name" "$url_name"
-            done
+          if [[ "$PUBLISH" == true ]]; then
+            git merge-base --is-ancestor "$SOURCE_SHA" origin/main
+          fi
+          tap_base=$(git -C homebrew-tap rev-parse HEAD)
+          python3 scripts/build-homebrew-bottle.py homebrew-tap "$SOURCE_SHA" bottle-output
+          if [[ -f bottle-output/update/Formula/btpipe.rb ]]; then
+            printf 'tap_base=%s\nsource_sha=%s\n' "$tap_base" "$SOURCE_SHA" >> "$GITHUB_OUTPUT"
+          fi
 
       - uses: actions/upload-artifact@v7
+        if: steps.build.outputs.tap_base != ''
         with:
           name: btpipe-homebrew-bottle
           path: bottle-output/
           if-no-files-found: error
+
+  submit-update:
+    if: (github.event_name == 'push' || inputs.publish) && needs.build-bottle.outputs.tap_base != ''
+    needs: build-bottle
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          repository: situ2001/homebrew-tap
+          ref: ${{ needs.build-bottle.outputs.tap_base }}
+          ssh-key: ${{ secrets.HOMEBREW_TAP_WRITE_KEY }}
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: btpipe-homebrew-bottle
+          path: ${{ runner.temp }}/btpipe-homebrew-bottle
+
+      - name: Push the new formula and bottle together
+        shell: bash
+        env:
+          SOURCE_SHA: ${{ needs.build-bottle.outputs.source_sha }}
+        run: |
+          branch="bottles/btpipe/$SOURCE_SHA"
+          existing=$(git ls-remote --heads origin "refs/heads/$branch")
+          if [[ -n "$existing" ]]; then
+            printf 'The tap already has a branch for %s\n' "$SOURCE_SHA"
+            exit 0
+          fi
+
+          git rm --ignore-unmatch 'Bottles/btpipe-*.tar.gz'
+          cp -R "$RUNNER_TEMP/btpipe-homebrew-bottle/update/." .
+          git add Formula/btpipe.rb Bottles
+          git -c user.name='github-actions[bot]' \
+            -c user.email='41898282+github-actions[bot]@users.noreply.github.com' \
+            commit -m "Update btpipe bottle for ${SOURCE_SHA:0:12}"
+          git push origin "HEAD:refs/heads/$branch"
