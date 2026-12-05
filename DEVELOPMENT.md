@@ -17,9 +17,9 @@ git submodule update --init -- vendor/libldac
 cargo build --release --locked
 ```
 
-Cargo builds and signs the Core Audio HAL driver and embeds the bundle in `btpipe`. Install the binary with `cargo install --path . --locked`. To install, update, or remove the system driver, open **More actions → HAL driver** in the TUI.
+Cargo builds and signs the Core Audio HAL driver and embeds the bundle in `btpipe`. Install the binary with `cargo install --path . --locked`.
 
-Run the TUI or CLI directly with Cargo:
+Before running `stream` with the default HAL input, launch the TUI with `cargo run --release` and install the driver from **More actions → HAL driver**.
 
 ```sh
 cargo run --release
@@ -34,6 +34,7 @@ cargo run --release -- test --xpc --takeover 'Your headset'
 
 ```sh
 cargo clippy --all-targets -- -D warnings
+bash scripts/build-hal.sh clippy
 cargo test
 ```
 

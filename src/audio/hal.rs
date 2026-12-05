@@ -97,7 +97,7 @@ fn device() -> Option<AudioObjectID> {
 fn driver_missing() -> io::Error {
     io::Error::new(
         io::ErrorKind::NotFound,
-        "btpipe Output driver is not loaded; install BTPipeOutput.driver, then run sudo killall coreaudiod",
+        "btpipe Output driver is not loaded. Run `btpipe` and open More actions → HAL driver to install or reload it.",
     )
 }
 

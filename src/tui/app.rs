@@ -1040,10 +1040,10 @@ impl App {
     }
 
     fn confirm_hal_choice(&mut self) {
-        let Some(choice) = self.dialog.as_ref().map(HalDialog::selected_choice) else {
+        let Some(dialog) = &mut self.dialog else {
             return;
         };
-        match choice {
+        match dialog.selected_choice() {
             HalChoice::ContinueStream => {
                 self.dialog = None;
                 self.launch_stream();
@@ -1054,9 +1054,6 @@ impl App {
                 self.launch_stream();
             }
             HalChoice::Run(action) => {
-                let Some(dialog) = &mut self.dialog else {
-                    return;
-                };
                 let (sender, receiver) = mpsc::channel();
                 match thread::Builder::new().spawn(move || {
                     let _ = sender.send(hal::apply(action));
