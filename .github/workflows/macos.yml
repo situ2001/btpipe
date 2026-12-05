@@ -1,0 +1,44 @@
+name: macOS build
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+          submodules: recursive
+
+      - name: Build the Apple Silicon executable
+        run: |
+          cargo build --release --locked
+          codesign --verify --strict target/release/btpipe
+          tar -czf target/btpipe-macos-arm64.tar.gz \
+            -C "$PWD/target/release" btpipe \
+            -C "$PWD" vendor/libldac/LICENSE vendor/libldac/NOTICE
+
+      - name: Build the source crate
+        run: cargo package --locked
+
+      - name: Upload the macOS executable archive
+        uses: actions/upload-artifact@v7
+        with:
+          path: target/btpipe-macos-arm64.tar.gz
+          archive: false
+          if-no-files-found: error
+
+      - name: Upload the source crate
+        uses: actions/upload-artifact@v7
+        with:
+          path: target/package/btpipe-*.crate
+          archive: false
+          if-no-files-found: error
