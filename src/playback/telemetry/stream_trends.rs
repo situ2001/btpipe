@@ -10,7 +10,7 @@ pub(crate) struct TrendSample {
     pub(crate) target_kbps: u32,
 }
 
-pub(super) struct StreamTrends {
+pub(in crate::playback) struct StreamTrends {
     started: Instant,
     rate: SampleRate,
     pending: Option<Window>,
@@ -37,7 +37,7 @@ impl Window {
 }
 
 impl StreamTrends {
-    pub(super) fn new(started: Instant, rate: SampleRate) -> Self {
+    pub(in crate::playback) fn new(started: Instant, rate: SampleRate) -> Self {
         Self {
             started,
             rate,
@@ -45,7 +45,7 @@ impl StreamTrends {
         }
     }
 
-    pub(super) fn record(
+    pub(in crate::playback) fn record(
         &mut self,
         completed: Instant,
         elapsed: Duration,
@@ -72,7 +72,7 @@ impl StreamTrends {
             .map(|window| window.sample(target_kbps, self.rate))
     }
 
-    pub(super) fn finish(&mut self, target_kbps: u32) -> Option<TrendSample> {
+    pub(in crate::playback) fn finish(&mut self, target_kbps: u32) -> Option<TrendSample> {
         self.pending
             .take()
             .map(|window| window.sample(target_kbps, self.rate))

@@ -2,9 +2,11 @@ mod client;
 mod session;
 mod socket;
 
-use super::avdtp::{REQUEST_TIMEOUT, stream_packet_len};
+use super::REQUEST_TIMEOUT;
 use session::Session;
-pub(crate) use socket::{MEDIA, SIGNAL, WAKE, poll_live};
+#[cfg(test)]
+pub(super) use socket::read_ready;
+pub(super) use socket::{MEDIA, SIGNAL, WAKE, poll_live};
 use std::{
     ffi::CStr,
     io::{self, Read, Write},
@@ -16,20 +18,19 @@ use std::{
 };
 
 #[derive(Clone, Copy)]
-pub enum Role {
+pub(super) enum Role {
     Signaling { takeover: bool },
     Media,
     Avrcp,
 }
 
-pub struct Channel {
+pub(super) struct Channel {
     _session: Session,
     socket: PacketSocket,
-    pending: Vec<u8>,
 }
 
 impl Channel {
-    pub fn open(
+    pub(super) fn open(
         address: &CStr,
         psm: u16,
         role: Role,
@@ -48,17 +49,16 @@ impl Channel {
                 stream: UnixStream::from(fd),
                 role,
             },
-            pending: Vec::new(),
         };
         channel.socket.configure(mtu)?;
         Ok((channel, mtu))
     }
 
-    pub fn send(&self, packet: &[u8]) -> io::Result<()> {
+    pub(super) fn send(&self, packet: &[u8]) -> io::Result<()> {
         self.socket.send(packet)
     }
 
-    pub fn try_send_signaling(&self, packet: &[u8]) -> io::Result<bool> {
+    pub(super) fn try_send_ready(&self, packet: &[u8]) -> io::Result<bool> {
         match socket::write_ready(self.socket.stream.as_fd(), packet) {
             Ok(count) if count == packet.len() => Ok(true),
             // A second write would be forwarded as a different SDU.
@@ -78,25 +78,26 @@ impl Channel {
         }
     }
 
-    pub fn receive(&mut self, buffer: &mut [u8], timeout: Duration) -> io::Result<Option<usize>> {
-        self.socket.receive(&mut self.pending, buffer, timeout)
+    pub(super) fn read(&self, buffer: &mut [u8], timeout: Option<Duration>) -> io::Result<usize> {
+        self.socket.read(buffer, timeout)
     }
 
-    pub fn fd(&self) -> BorrowedFd<'_> {
+    pub(super) fn fd(&self) -> BorrowedFd<'_> {
         self.socket.stream.as_fd()
     }
 
-    pub fn read_avrcp(&self, buffer: &mut [u8]) -> io::Result<usize> {
-        assert!(matches!(self.socket.role, Role::Avrcp));
-        (&self.socket.stream).read(buffer)
+    pub(super) fn enable_live_media(&self) -> io::Result<()> {
+        // Live playback owns the media descriptor. Teardown keeps it open
+        // after playback stops and no longer writes to it.
+        self.socket.stream.set_nonblocking(true)
     }
 
-    pub fn live_media(&self) -> io::Result<LiveMedia<'_>> {
-        self.socket.live_media()
-    }
-
-    pub fn has_buffered_signal(&self) -> io::Result<bool> {
-        Ok(stream_packet_len(&self.pending)?.is_some())
+    pub(super) fn send_live(
+        &self,
+        packet: &[u8],
+        wait: impl FnMut(MediaWait<'_>) -> io::Result<MediaReady>,
+    ) -> MediaSubmission {
+        self.socket.send_live(packet, wait)
     }
 }
 
@@ -105,23 +106,21 @@ struct PacketSocket {
     role: Role,
 }
 
-pub struct LiveMedia<'a>(&'a PacketSocket);
-
-pub enum MediaReady {
+pub(super) enum MediaReady {
     Empty,
     Pending,
     Stop,
 }
 
 #[derive(Clone, Copy)]
-pub struct MediaWait<'a> {
+pub(super) struct MediaWait<'a> {
     fd: BorrowedFd<'a>,
     deadline: Instant,
     probe: bool,
 }
 
 impl<'a> MediaWait<'a> {
-    pub fn poll_interest(self) -> io::Result<(BorrowedFd<'a>, i32)> {
+    pub(super) fn poll_interest(self) -> io::Result<(BorrowedFd<'a>, i32)> {
         let remaining = self.deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
             return Err(io::Error::new(
@@ -140,25 +139,25 @@ impl<'a> MediaWait<'a> {
     }
 }
 
-pub fn poll_millis(remaining: Duration) -> i32 {
+pub(super) fn poll_millis(remaining: Duration) -> i32 {
     // Round up so a fractional millisecond doesn't wake before the deadline.
     remaining.as_nanos().div_ceil(1_000_000) as i32
 }
 
-pub struct MediaSubmission {
-    pub sent: io::Result<bool>,
-    pub gate_missed: bool,
+pub(super) struct MediaSubmission {
+    pub(super) sent: io::Result<bool>,
+    pub(super) gate_missed: bool,
 }
 
-impl LiveMedia<'_> {
+impl PacketSocket {
     // Wait can also service capture, stop, and signaling. Only readiness for
     // the configured empty queue permits a write.
-    pub fn send(
+    fn send_live(
         &self,
         packet: &[u8],
         mut wait: impl FnMut(MediaWait<'_>) -> io::Result<MediaReady>,
     ) -> MediaSubmission {
-        let fd = self.0.stream.as_fd();
+        let fd = self.stream.as_fd();
         let deadline = Instant::now() + REQUEST_TIMEOUT;
         let mut gate_missed = false;
         let sent = (|| {
@@ -170,7 +169,7 @@ impl LiveMedia<'_> {
                 })? {
                     MediaReady::Stop => return Ok(false),
                     MediaReady::Pending => gate_missed = true,
-                    MediaReady::Empty => match self.0.write_packet(packet) {
+                    MediaReady::Empty => match self.write_packet(packet) {
                         Ok(()) => return Ok(true),
                         Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
                             gate_missed = true
@@ -183,60 +182,15 @@ impl LiveMedia<'_> {
         })();
         MediaSubmission { sent, gate_missed }
     }
-}
 
-impl PacketSocket {
-    fn receive(
-        &self,
-        pending: &mut Vec<u8>,
-        buffer: &mut [u8],
-        timeout: Duration,
-    ) -> io::Result<Option<usize>> {
-        let deadline = Instant::now() + timeout;
-        let mut chunk = [0; 4096];
-        loop {
-            if let Some(length) = stream_packet_len(pending)? {
-                if length > buffer.len() {
-                    return Err(io::Error::other("AVDTP frame exceeds L2CAP SDU size"));
-                }
-                buffer[..length].copy_from_slice(&pending[..length]);
-                pending.drain(..length);
-                return Ok(Some(length));
+    fn read(&self, buffer: &mut [u8], timeout: Option<Duration>) -> io::Result<usize> {
+        if let Some(timeout) = timeout {
+            if timeout.is_zero() {
+                return socket::read_ready(self.stream.as_fd(), buffer);
             }
-            let read = if timeout.is_zero() {
-                self.read_ready(&mut chunk)
-            } else {
-                let remaining = deadline.saturating_duration_since(Instant::now());
-                if remaining.is_zero() {
-                    return Ok(None);
-                }
-                self.stream.set_read_timeout(Some(remaining))?;
-                (&self.stream).read(&mut chunk)
-            };
-            match read {
-                Ok(0) => {
-                    return Err(io::Error::new(
-                        io::ErrorKind::UnexpectedEof,
-                        "Classic XPC L2CAP channel closed",
-                    ));
-                }
-                Ok(length) => pending.extend_from_slice(&chunk[..length]),
-                Err(error)
-                    if matches!(
-                        error.kind(),
-                        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
-                    ) =>
-                {
-                    return Ok(None);
-                }
-                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
-                Err(error) => return Err(error),
-            }
+            self.stream.set_read_timeout(Some(timeout))?;
         }
-    }
-
-    fn read_ready(&self, buffer: &mut [u8]) -> io::Result<usize> {
-        socket::read_ready(self.stream.as_fd(), buffer)
+        (&self.stream).read(buffer)
     }
 
     fn configure(&self, mtu: u16) -> io::Result<()> {
@@ -273,14 +227,6 @@ impl PacketSocket {
             self.wait_writable(REQUEST_TIMEOUT)?;
         }
         self.write_packet(packet)
-    }
-
-    fn live_media(&self) -> io::Result<LiveMedia<'_>> {
-        assert!(matches!(self.role, Role::Media));
-        // Live playback owns the media descriptor. AVDTP teardown keeps it
-        // open after the pump stops, but never writes to it.
-        self.stream.set_nonblocking(true)?;
-        Ok(LiveMedia(self))
     }
 
     fn write_packet(&self, packet: &[u8]) -> io::Result<()> {
@@ -325,10 +271,10 @@ mod tests {
         let (mut signal, mut peer) = UnixStream::pair().unwrap();
         let (mut wake, mut notify) = io::pipe().unwrap();
         writer.send(b"already queued").unwrap();
-        let media = writer.live_media().unwrap();
+        writer.stream.set_nonblocking(true).unwrap();
         peer.write_all(b"C").unwrap();
 
-        let submission = media.send(b"must not be written", |wait| {
+        let submission = writer.send_live(b"must not be written", |wait| {
             let (fd, timeout) = wait.poll_interest()?;
             match poll_live(wake.as_fd(), signal.as_fd(), false, Some(fd), timeout)? {
                 SIGNAL => {
@@ -362,7 +308,7 @@ mod tests {
     #[test]
     fn pending_encoder_packet_resumes_after_empty_gate_exactly_once() {
         let (writer, mut sink) = media_pair();
-        let media = writer.live_media().unwrap();
+        writer.stream.set_nonblocking(true).unwrap();
         let (signal, _peer) = UnixStream::pair().unwrap();
         let (wake, _notify) = io::pipe().unwrap();
         let mut encoder = StreamEncoder::new(
@@ -384,7 +330,7 @@ mod tests {
             };
             assert_eq!(packet.bytes[2..4], seq.to_be_bytes());
             assert_eq!(packet.bytes[4..8], ts.to_be_bytes());
-            let submission = media.send(packet.bytes, |wait| {
+            let submission = writer.send_live(packet.bytes, |wait| {
                 let (fd, timeout) = wait.poll_interest()?;
                 let ready = poll_live(wake.as_fd(), signal.as_fd(), false, Some(fd), timeout)?;
                 if ready & MEDIA != 0 {
@@ -420,42 +366,6 @@ mod tests {
             wait.poll_interest().unwrap_err().kind(),
             io::ErrorKind::TimedOut
         );
-    }
-
-    #[test]
-    fn signaling_poll_returns_without_waiting_for_the_rest_of_a_packet() {
-        let (stream, mut peer) = UnixStream::pair().unwrap();
-        let watchdog = Duration::from_secs(2);
-        stream.set_read_timeout(Some(watchdog)).unwrap();
-        let socket = PacketSocket {
-            stream,
-            role: Role::Signaling { takeover: false },
-        };
-        let mut buffer = [0; 16];
-        let mut pending = Vec::new();
-        let report = [0x20, 0x0d, 0x04, 0x00, 0x28];
-        peer.write_all(&report[..3]).unwrap();
-
-        let start = Instant::now();
-        assert_eq!(
-            socket
-                .receive(&mut pending, &mut buffer, Duration::ZERO)
-                .unwrap(),
-            None
-        );
-        assert!(
-            start.elapsed() < watchdog,
-            "the signaling read waited for bytes"
-        );
-
-        peer.write_all(&report[3..]).unwrap();
-        assert_eq!(
-            socket
-                .receive(&mut pending, &mut buffer, Duration::ZERO)
-                .unwrap(),
-            Some(report.len())
-        );
-        assert_eq!(buffer[..report.len()], report);
     }
 
     #[test]

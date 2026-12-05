@@ -12,7 +12,8 @@ use crate::{
     audio::{capture::Input, encoder::ldac::ChannelMode, pcm::SampleRate},
     bluetooth::{Backend, Device, avdtp::Sink},
     playback::{
-        self, LevelReading, StreamConfig, VolumeState, meter::FLOOR_DB, spectrum::SPECTRUM_BANDS,
+        self, StreamConfig, VolumeState,
+        telemetry::{FLOOR_DB, LevelReading, SPECTRUM_BANDS},
     },
 };
 use std::{

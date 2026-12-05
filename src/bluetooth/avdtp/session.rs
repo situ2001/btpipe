@@ -1,0 +1,590 @@
+use super::{
+    super::{
+        Backend, Device, REQUEST_TIMEOUT,
+        classic_xpc::{self, Role},
+        public::PublicChannel,
+    },
+    signaling::{ClassicSignaling, PublicSocket, Signaling},
+    stream::Media,
+    wire::{
+        ABORT, BAD_STATE, CLOSE, DISCOVER, GET_CAPABILITIES, OPEN, SET_CONFIGURATION, START,
+        SUSPEND, Sink, configuration, discovered_sinks, ldac_capabilities, parse_delay_report,
+        peer_reply,
+    },
+};
+use crate::{
+    audio::{encoder::ldac::ChannelMode, pcm::SampleRate},
+    stream_wake,
+};
+use std::{
+    fmt, io,
+    time::{Duration, Instant},
+};
+
+const AVDTP_PSM: u16 = 0x0019;
+const LINK_WAIT: Duration = Duration::from_secs(20);
+
+#[derive(Debug)]
+struct Rejection {
+    signal: u8,
+    payload: Vec<u8>,
+}
+
+impl fmt::Display for Rejection {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "AVDTP signal {:#04x} rejected by the headset: {:02x?}",
+            self.signal, self.payload,
+        )
+    }
+}
+
+impl std::error::Error for Rejection {}
+
+pub(crate) struct Session {
+    state: State,
+    channel: Connection,
+}
+
+enum Connection {
+    Public(PublicSocket),
+    ClassicXpc(ClassicSignaling),
+}
+
+impl Connection {
+    fn signaling(&mut self) -> &mut dyn Signaling {
+        match self {
+            Self::Public(channel) => channel,
+            Self::ClassicXpc(channel) => channel,
+        }
+    }
+}
+
+pub(super) struct State {
+    label: u8,
+    endpoint: Option<Endpoint>,
+    release_pending: Option<u8>,
+    pending_delay_tenths_ms: Option<u16>,
+    // Finish this reply before accepting another peer command.
+    pending_reply: Option<Vec<u8>>,
+    // L2CAP SDUs use a 16-bit length.
+    packet: Vec<u8>,
+}
+
+#[derive(Clone, Copy)]
+struct Endpoint {
+    seid: u8,
+    rate: SampleRate,
+    channel_mode: ChannelMode,
+    open: bool,
+}
+
+impl Session {
+    pub(crate) fn connect(device: &Device, backend: Backend) -> io::Result<Self> {
+        let channel = match backend {
+            Backend::Public => PublicChannel::open(&device.address, AVDTP_PSM, true, LINK_WAIT)
+                .map(|(channel, mtu)| Connection::Public(PublicSocket::new(channel, mtu))),
+            Backend::ClassicXpc { takeover } => {
+                let address = device.classic_address()?;
+                classic_xpc::Channel::open(
+                    &address,
+                    AVDTP_PSM,
+                    Role::Signaling { takeover },
+                    LINK_WAIT,
+                )
+                .map(|(channel, mtu)| Connection::ClassicXpc(ClassicSignaling::new(channel, mtu)))
+            }
+        }
+        .map_err(|error| channel_error("signaling", &error))?;
+        Ok(Self {
+            channel,
+            state: State {
+                label: 0,
+                endpoint: None,
+                release_pending: None,
+                pending_delay_tenths_ms: None,
+                pending_reply: None,
+                packet: vec![0; usize::from(u16::MAX)],
+            },
+        })
+    }
+
+    pub(crate) fn sinks(&mut self) -> io::Result<Vec<Sink>> {
+        let channel = self.channel.signaling();
+        let discovery = self.state.request(channel, DISCOVER, &[])?;
+        discovered_sinks(&discovery)?
+            .map(|(seid, busy)| {
+                stream_wake::check_stop()?;
+                let caps = self.state.request(channel, GET_CAPABILITIES, &[seid])?;
+                Ok(Sink {
+                    seid,
+                    busy,
+                    ldac: ldac_capabilities(&caps)?,
+                })
+            })
+            .collect()
+    }
+
+    pub(crate) fn with_media<T>(
+        &mut self,
+        sink: &Sink,
+        device: &Device,
+        rate: SampleRate,
+        channel_mode: ChannelMode,
+        stream: impl FnOnce(&mut Media<'_>) -> io::Result<T>,
+    ) -> io::Result<T> {
+        let state = &mut self.state;
+        let signaling = self.channel.signaling();
+        configure_endpoint(
+            state.release_pending,
+            sink.seid,
+            rate,
+            channel_mode,
+            |signal, body, deadline| state.request_until(signaling, signal, body, deadline),
+        )?;
+        state.release_pending = None;
+        state.endpoint = Some(Endpoint {
+            seid: sink.seid,
+            rate,
+            channel_mode,
+            open: false,
+        });
+
+        if let Err(error) =
+            stream_wake::check_stop().and_then(|()| state.request(signaling, OPEN, &[sink.seid]))
+        {
+            return after_teardown(Err(error), state.finish_endpoint(signaling));
+        }
+        state.endpoint = Some(Endpoint {
+            seid: sink.seid,
+            rate,
+            channel_mode,
+            open: true,
+        });
+
+        let media = match &mut self.channel {
+            Connection::Public(signal) => {
+                PublicChannel::open(&device.address, AVDTP_PSM, false, LINK_WAIT)
+                    .map(|(media, mtu)| Media::public(state, signal, media, mtu))
+                    .map_err(|error| channel_error("media", &error))
+            }
+            Connection::ClassicXpc(signal) => device.classic_address().and_then(|address| {
+                classic_xpc::Channel::open(&address, AVDTP_PSM, Role::Media, LINK_WAIT)
+                    .map(|(media, mtu)| Media::classic(state, signal, media, mtu))
+                    .map_err(|error| channel_error("media", &error))
+            }),
+        };
+        match media {
+            Ok(mut media) => {
+                let result = stream(&mut media);
+                // CLOSE starts transport release. Keep the media socket alive
+                // until the peer has replied to this request.
+                after_teardown(result, media.finish_endpoint())
+            }
+            Err(error) => {
+                after_teardown(Err(error), state.finish_endpoint(self.channel.signaling()))
+            }
+        }
+    }
+}
+
+fn channel_error(kind: &str, error: &io::Error) -> io::Error {
+    io::Error::new(error.kind(), format!("open AVDTP {kind} channel: {error}"))
+}
+
+fn after_teardown<T>(result: io::Result<T>, teardown: io::Result<()>) -> io::Result<T> {
+    if result.is_err()
+        && let Err(error) = &teardown
+    {
+        tracing::warn!(%error, "AVDTP teardown also failed");
+    }
+    result.and_then(|value| teardown.map(|()| value))
+}
+
+impl State {
+    pub(super) fn take_delay_report(&mut self) -> Option<u16> {
+        self.pending_delay_tenths_ms.take()
+    }
+
+    pub(super) fn start(&mut self, channel: &mut dyn Signaling) -> io::Result<()> {
+        let Some(Endpoint {
+            seid, open: true, ..
+        }) = self.endpoint
+        else {
+            panic!("AVDTP START requires an open endpoint");
+        };
+        stream_wake::check_stop()?;
+        self.request(channel, START, &[seid])?;
+        Ok(())
+    }
+
+    pub(super) fn finish_endpoint(&mut self, channel: &mut dyn Signaling) -> io::Result<()> {
+        self.pending_delay_tenths_ms = None;
+        let Some(endpoint) = self.endpoint else {
+            return self
+                .flush_reply(|reply| channel.send(reply).map(|()| true))
+                .map(|_| ());
+        };
+        let signal = if endpoint.open { CLOSE } else { ABORT };
+        let result = self.request(channel, signal, &[endpoint.seid]);
+        self.endpoint = None;
+        if signal == CLOSE && result.is_ok() {
+            self.release_pending = Some(endpoint.seid);
+        }
+        result.map(|_| ())
+    }
+
+    pub(super) fn has_pending_reply(&self) -> bool {
+        self.pending_reply.is_some()
+    }
+
+    pub(super) fn service_ready_signal(
+        &mut self,
+        channel: &mut ClassicSignaling,
+    ) -> io::Result<()> {
+        if self.has_pending_reply() {
+            self.flush_reply(|reply| channel.try_send(reply))?;
+        } else if let Some((header, signal, length)) = self.receive(channel, Duration::ZERO)?
+            && header & 3 == 0
+        {
+            self.answer(header, signal, length, |reply| channel.try_send(reply))?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn wait_until(
+        &mut self,
+        channel: &mut dyn Signaling,
+        deadline: Instant,
+    ) -> io::Result<()> {
+        if Instant::now() >= deadline
+            || !self.flush_reply(|reply| channel.send(reply).map(|()| true))?
+        {
+            return Ok(());
+        }
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Ok(());
+            }
+            let Some((header, signal, length)) = self.receive(channel, remaining)? else {
+                return Ok(());
+            };
+            if header & 3 == 0
+                && !self.answer(header, signal, length, |reply| {
+                    channel.send(reply).map(|()| true)
+                })?
+            {
+                return Ok(());
+            }
+        }
+    }
+
+    fn request(
+        &mut self,
+        channel: &mut dyn Signaling,
+        signal: u8,
+        body: &[u8],
+    ) -> io::Result<Vec<u8>> {
+        self.request_until(channel, signal, body, None)
+    }
+
+    fn request_until(
+        &mut self,
+        channel: &mut dyn Signaling,
+        signal: u8,
+        body: &[u8],
+        deadline: Option<Instant>,
+    ) -> io::Result<Vec<u8>> {
+        self.flush_reply(|reply| channel.send(reply).map(|()| true))?;
+        let label = self.label;
+        self.label = (label + 1) & 0x0f;
+        let mut command = vec![label << 4, signal];
+        command.extend_from_slice(body);
+        tracing::debug!(label, signal, "AVDTP request");
+        channel.send(&command)?;
+
+        let deadline = deadline.unwrap_or_else(|| Instant::now() + REQUEST_TIMEOUT);
+        while let Some((header, received_signal, length)) = self.receive_until(channel, deadline)? {
+            if header & 3 == 0 {
+                self.answer(header, received_signal, length, |reply| {
+                    channel.send(reply).map(|()| true)
+                })?;
+            } else if header >> 4 == label && received_signal == signal {
+                let payload = &self.packet[2..length];
+                tracing::debug!(label, signal, accepted = header & 3 == 2, "AVDTP response");
+                if header & 3 == 2 {
+                    return Ok(payload.to_vec());
+                }
+                return Err(io::Error::other(Rejection {
+                    signal,
+                    payload: payload.to_vec(),
+                }));
+            }
+        }
+        Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            format!("no response to AVDTP signal {signal:#04x}"),
+        ))
+    }
+
+    fn receive_until(
+        &mut self,
+        channel: &mut dyn Signaling,
+        deadline: Instant,
+    ) -> io::Result<Option<(u8, u8, usize)>> {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Ok(None);
+        }
+        self.receive(channel, remaining)
+    }
+
+    fn receive(
+        &mut self,
+        channel: &mut dyn Signaling,
+        timeout: Duration,
+    ) -> io::Result<Option<(u8, u8, usize)>> {
+        let Some(length) = channel.receive(&mut self.packet, timeout)? else {
+            return Ok(None);
+        };
+        if length < 2 {
+            return Err(io::Error::other("short AVDTP signaling packet"));
+        }
+        let header = self.packet[0];
+        if header & 0x0c != 0 {
+            return Err(io::Error::other(
+                "this prototype does not handle fragmented AVDTP signaling",
+            ));
+        }
+        Ok(Some((header, self.packet[1] & 0x3f, length)))
+    }
+
+    fn answer(
+        &mut self,
+        header: u8,
+        signal: u8,
+        length: usize,
+        send: impl FnOnce(&[u8]) -> io::Result<bool>,
+    ) -> io::Result<bool> {
+        let body = &self.packet[2..length];
+        if self.endpoint.is_some()
+            && let Some(tenths) = parse_delay_report(signal, body)
+        {
+            self.pending_delay_tenths_ms = Some(tenths);
+            tracing::debug!(delay_tenths_ms = tenths, "AVDTP delay report");
+        }
+        let (response, stopped) = peer_reply(
+            header,
+            signal,
+            body,
+            self.endpoint
+                .map(|endpoint| (endpoint.rate, endpoint.channel_mode)),
+        );
+        tracing::debug!(label = header >> 4, signal, stopped, "AVDTP peer command");
+        if stopped && signal != SUSPEND {
+            self.endpoint = None;
+        }
+        self.pending_reply = Some(response);
+        let written = self.flush_reply(send)?;
+        if stopped {
+            return Err(io::Error::other(format!(
+                "headset stopped the stream ({signal:#04x})"
+            )));
+        }
+        Ok(written)
+    }
+
+    fn flush_reply(&mut self, send: impl FnOnce(&[u8]) -> io::Result<bool>) -> io::Result<bool> {
+        let Some(response) = &self.pending_reply else {
+            return Ok(true);
+        };
+        let started = tracing::enabled!(tracing::Level::TRACE).then(Instant::now);
+        let result = send(response);
+        if let Some(started) = started {
+            tracing::trace!(
+                elapsed_us = started.elapsed().as_micros(),
+                sent = matches!(result, Ok(true)),
+                ok = result.is_ok(),
+                "AVDTP reply write"
+            );
+        }
+        if !matches!(result, Ok(false)) {
+            self.pending_reply = None;
+        }
+        result
+    }
+}
+
+fn configure_endpoint(
+    previous_seid: Option<u8>,
+    seid: u8,
+    rate: SampleRate,
+    channel_mode: ChannelMode,
+    mut request: impl FnMut(u8, &[u8], Option<Instant>) -> io::Result<Vec<u8>>,
+) -> io::Result<()> {
+    if let Some(previous) = previous_seid {
+        let deadline = Instant::now() + REQUEST_TIMEOUT;
+        let mut last_probe = "no DISCOVER response";
+        loop {
+            stream_wake::check_stop()?;
+            if Instant::now() >= deadline {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    format!(
+                        "headset did not release AVDTP endpoint {}: {last_probe}",
+                        previous >> 2
+                    ),
+                ));
+            }
+            last_probe = match request(DISCOVER, &[], Some(deadline)) {
+                Ok(discovery) => {
+                    if discovered_sinks(&discovery)?
+                        .any(|(candidate, busy)| candidate == previous && !busy)
+                    {
+                        break;
+                    }
+                    "DISCOVER did not list it as free"
+                }
+                // A headset may reject discovery before it finishes closing the stream.
+                Err(error)
+                    if error
+                        .get_ref()
+                        .and_then(|source| source.downcast_ref::<Rejection>())
+                        .is_some_and(|rejection| {
+                            rejection.signal == DISCOVER && rejection.payload == [BAD_STATE]
+                        }) =>
+                {
+                    "DISCOVER returned BAD_STATE"
+                }
+                Err(error) => return Err(error),
+            };
+            crate::run_loop::wait_until(
+                deadline.min(Instant::now() + stream_wake::STOP_CHECK_INTERVAL),
+            );
+        }
+    }
+    stream_wake::check_stop()?;
+    request(
+        SET_CONFIGURATION,
+        &configuration(seid, rate, channel_mode),
+        None,
+    )?;
+    Ok(())
+}
+
+#[cfg(test)]
+#[expect(
+    clippy::unwrap_used,
+    reason = "these wire fixtures are expected to decode or match a capability"
+)]
+mod tests {
+    use super::*;
+    use crate::bluetooth::avdtp::wire::LOCAL_SEID;
+
+    #[test]
+    fn reconfiguration_keeps_waiting_after_discover_bad_state() {
+        let seid = 4;
+        let mut requests = Vec::new();
+        let result = configure_endpoint(
+            Some(seid),
+            seid,
+            SampleRate::Hz96000,
+            ChannelMode::Stereo,
+            |signal, body, deadline| {
+                requests.push(signal);
+                match requests.as_slice() {
+                    [DISCOVER] => {
+                        assert!(deadline.is_some());
+                        Err(io::Error::other(Rejection {
+                            signal,
+                            payload: vec![BAD_STATE],
+                        }))
+                    }
+                    [DISCOVER, DISCOVER] => Ok(vec![seid, 0x08]),
+                    [DISCOVER, DISCOVER, SET_CONFIGURATION] => {
+                        assert_eq!(ldac_capabilities(&body[2..]).unwrap(), Some((0x04, 0x01)));
+                        Ok(Vec::new())
+                    }
+                    _ => panic!("unexpected requests: {requests:02x?}"),
+                }
+            },
+        );
+        assert!(result.is_ok(), "{result:?}");
+        assert_eq!(requests, [DISCOVER, DISCOVER, SET_CONFIGURATION]);
+    }
+
+    #[test]
+    fn reconfiguration_does_not_retry_a_different_discover_rejection() {
+        let mut requests = 0;
+        let error = configure_endpoint(
+            Some(4),
+            4,
+            SampleRate::Hz96000,
+            ChannelMode::Stereo,
+            |signal, _, _| {
+                requests += 1;
+                assert_eq!(signal, DISCOVER);
+                Err(io::Error::other(Rejection {
+                    signal,
+                    payload: vec![0x19],
+                }))
+            },
+        )
+        .unwrap_err();
+        assert_eq!(requests, 1);
+        assert_eq!(
+            error.to_string(),
+            "AVDTP signal 0x01 rejected by the headset: [19]"
+        );
+    }
+
+    #[test]
+    fn reconfiguration_waits_until_the_old_endpoint_is_released() {
+        let old_seid = 4;
+        let next_seid = 8;
+        let mut discoveries = 0;
+        let result = configure_endpoint(
+            Some(old_seid),
+            next_seid,
+            SampleRate::Hz96000,
+            ChannelMode::DualChannel,
+            |signal, body, _| match signal {
+                DISCOVER => {
+                    assert!(body.is_empty());
+                    discoveries += 1;
+                    let old_flags = if discoveries == 1 { 2 } else { 0 };
+                    Ok(vec![old_seid | old_flags, 0x08, next_seid, 0x08])
+                }
+                SET_CONFIGURATION if discoveries < 2 => Err(io::Error::other(
+                    "AVDTP signal 0x03 rejected by the headset: [00, 31]",
+                )),
+                SET_CONFIGURATION => {
+                    assert_eq!(&body[..2], &[next_seid, LOCAL_SEID]);
+                    assert_eq!(ldac_capabilities(&body[2..]).unwrap(), Some((0x04, 0x02)));
+                    Ok(Vec::new())
+                }
+                _ => panic!("unexpected signal: {signal:#04x}"),
+            },
+        );
+        assert!(result.is_ok(), "{result:?}");
+    }
+
+    #[test]
+    fn first_configuration_does_not_wait_for_a_release() {
+        configure_endpoint(
+            None,
+            4,
+            SampleRate::Hz44100,
+            ChannelMode::Stereo,
+            |signal, body, deadline| {
+                assert_eq!(signal, SET_CONFIGURATION);
+                assert!(deadline.is_none());
+                assert_eq!(ldac_capabilities(&body[2..]).unwrap(), Some((0x20, 0x01)));
+                Ok(Vec::new())
+            },
+        )
+        .unwrap();
+    }
+}

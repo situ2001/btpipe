@@ -152,7 +152,7 @@ fn plot(frame: &mut Frame, area: Rect, block: Block<'_>, minimum: Option<f64>, s
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::playback::TrendSample;
+    use crate::playback::telemetry::TrendSample;
     use ratatui::{Terminal, backend::TestBackend};
     use std::time::Duration;
 

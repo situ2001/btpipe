@@ -1,8 +1,5 @@
 use crate::{
-    playback::{
-        meter::FLOOR_DB,
-        spectrum::{AUDIBLE_HI_RES_SPLIT, SPECTRUM_BANDS},
-    },
+    playback::telemetry::{AUDIBLE_HI_RES_SPLIT, FLOOR_DB, SPECTRUM_BANDS},
     tui::app::MeterState,
 };
 use ratatui::{
@@ -97,7 +94,7 @@ fn bar_color(row_from_bottom: usize, height: usize, ultrasonic: bool) -> Color {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::playback::LevelReading;
+    use crate::playback::telemetry::LevelReading;
     use ratatui::{Terminal, backend::TestBackend};
     use std::time::Instant;
 
