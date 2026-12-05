@@ -21,7 +21,7 @@ unsafe extern "C" {
     ) -> c_int;
 }
 
-pub struct Abr {
+pub(super) struct Abr {
     handle: NonNull<c_void>,
     target_eqmid: c_int,
     min_bitrate: Option<Bitrate>,
@@ -32,7 +32,7 @@ pub struct Abr {
 impl Abr {
     pub const START_BITRATE: Bitrate = Bitrate::SQ;
 
-    pub fn new(min_bitrate: Option<Bitrate>) -> io::Result<Self> {
+    pub(super) fn new(min_bitrate: Option<Bitrate>) -> io::Result<(Self, Bitrate)> {
         let initial = match min_bitrate {
             Some(floor) if floor.kbps() > Self::START_BITRATE.kbps() => floor,
             _ => Self::START_BITRATE,
@@ -51,10 +51,10 @@ impl Abr {
         if unsafe { ldac_ABR_Init(handle.as_ptr(), INTERVAL.as_millis() as c_uint) } != 0 {
             return Err(io::Error::other("could not initialize libldac ABR"));
         }
-        Ok(abr)
+        Ok((abr, initial))
     }
 
-    pub fn observe_send(
+    pub(super) fn observe_send(
         &mut self,
         encoder: &mut Encoder,
         started: Instant,
@@ -138,7 +138,7 @@ mod tests {
     #[test]
     fn aosp_abr_changes_payload_rate_without_resetting_rtp() {
         let mut encoder = Encoder::new(895, Abr::START_BITRATE).unwrap();
-        let mut abr = Abr::new(None).unwrap();
+        let (mut abr, _) = Abr::new(None).unwrap();
         let mut pcm = [0.0; SAMPLES_PER_BLOCK];
         let mut clock = Instant::now();
         let (mut sequence, mut timestamp) = (0u16, 0u32);
@@ -186,7 +186,7 @@ mod tests {
     #[test]
     fn sustained_sub_double_period_congestion_steps_down_bitrate() {
         let mut encoder = Encoder::new(895, Abr::START_BITRATE).unwrap();
-        let mut abr = Abr::new(None).unwrap();
+        let (mut abr, _) = Abr::new(None).unwrap();
         let mut pcm = [0.0; SAMPLES_PER_BLOCK];
         let mut clock = Instant::now();
         let mut stepped_down = false;
@@ -215,7 +215,7 @@ mod tests {
     fn abr_floor_prevents_dropping_below_configured_minimum_and_still_ramps_up() {
         let floor = Bitrate::SQ;
         let mut encoder = Encoder::new(895, floor).unwrap();
-        let mut abr = Abr::new(Some(floor)).unwrap();
+        let (mut abr, _) = Abr::new(Some(floor)).unwrap();
         let mut pcm = [0.0; SAMPLES_PER_BLOCK];
         let mut clock = Instant::now();
 

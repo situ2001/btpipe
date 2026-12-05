@@ -2,14 +2,12 @@
 //! media SDU is pending; the packet borrows the encoder's own storage.
 use super::{ChannelMode, LdacOutput, SampleRate, StreamConfig, VolumeState, encode_packet};
 use crate::{
-    audio::{
-        capture::SystemAudio,
-        wake::{self, CaptureWake},
-    },
+    audio::capture::SystemAudio,
     bluetooth::{
         avdtp::Session,
         classic_xpc::{MEDIA, MediaReady, MediaWait, SIGNAL, WAKE, poll_live, poll_millis},
     },
+    stream_wake::{self, StreamWake},
 };
 use std::{io, os::fd::BorrowedFd, sync::mpsc::Receiver, time::Instant};
 use tracing::{Level, enabled, trace};
@@ -39,15 +37,15 @@ impl<'a> Wait<'a> {
     }
 }
 
-fn turn(session: &mut Session, wake: &CaptureWake, wait: Wait<'_>) -> io::Result<MediaReady> {
+fn turn(session: &mut Session, wake: &StreamWake, wait: Wait<'_>) -> io::Result<MediaReady> {
     loop {
-        if wake::stopping() {
+        if stream_wake::stopping() {
             return Ok(MediaReady::Stop);
         }
         let (signal, writing, buffered) = session.live_signal_interest()?;
         let (media, timeout) = wait.poll_interest(buffered)?;
         let ready = poll_live(wake.fd(), signal, writing, media, timeout);
-        if wake::stopping() {
+        if stream_wake::stopping() {
             return Ok(MediaReady::Stop);
         }
         let ready = match ready {
@@ -72,7 +70,7 @@ fn turn(session: &mut Session, wake: &CaptureWake, wait: Wait<'_>) -> io::Result
 pub(super) fn run(
     output: &mut LdacOutput<'_>,
     capture: &mut SystemAudio,
-    wake: &CaptureWake,
+    wake: &StreamWake,
     controls: &Receiver<StreamConfig>,
     volume_rx: Option<&Receiver<VolumeState>>,
     rates: &[SampleRate],

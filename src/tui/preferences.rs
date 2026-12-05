@@ -88,12 +88,10 @@ fn encode_profiles(profiles: &HashMap<String, StreamConfig>) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{
-        audio::{
-            dsp::CrossfeedMode,
-            encoder::{BitDepth, Bitrate, ChannelMode, SampleRate},
-        },
-        playback::BitrateMode,
+    use crate::audio::{
+        dsp::CrossfeedMode,
+        encoder::ldac::{BitDepth, Bitrate, BitrateMode, ChannelMode},
+        pcm::SampleRate,
     };
 
     #[test]

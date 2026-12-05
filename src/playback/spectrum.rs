@@ -1,4 +1,4 @@
-use crate::audio::encoder::PcmBlock;
+use crate::audio::pcm::PcmBlock;
 use std::f32::consts::TAU;
 
 pub(crate) const SPECTRUM_BANDS: usize = 24;
@@ -194,7 +194,7 @@ fn fft_in_place(real: &mut [f32; FFT_SIZE], imag: &mut [f32; FFT_SIZE]) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::audio::encoder::SAMPLES_PER_BLOCK;
+    use crate::audio::pcm::SAMPLES_PER_BLOCK;
 
     fn feed_sine(analyzer: &mut SpectrumAnalyzer, sample_rate_hz: u32, freq_hz: f32) {
         let mut block = [0.0_f32; SAMPLES_PER_BLOCK];

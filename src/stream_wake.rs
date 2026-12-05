@@ -12,9 +12,9 @@ static STOPPING: AtomicBool = AtomicBool::new(false);
 
 pub(crate) const STOP_CHECK_INTERVAL: std::time::Duration = std::time::Duration::from_millis(50);
 
-pub(crate) struct CaptureWake(RawFd);
+pub(crate) struct StreamWake(RawFd);
 
-impl CaptureWake {
+impl StreamWake {
     pub(crate) fn fd(&self) -> BorrowedFd<'_> {
         // SAFETY: The read end of the wake pipe lives until process exit.
         unsafe { BorrowedFd::borrow_raw(self.0) }
@@ -37,7 +37,7 @@ impl CaptureWake {
     }
 }
 
-pub(crate) fn watch_stop(use_wake_pipe: bool) -> io::Result<Option<CaptureWake>> {
+pub(crate) fn watch_stop(use_wake_pipe: bool) -> io::Result<Option<StreamWake>> {
     let wake = if use_wake_pipe {
         Some(open_pipe()?)
     } else {
@@ -60,7 +60,7 @@ pub(crate) fn watch_stop(use_wake_pipe: bool) -> io::Result<Option<CaptureWake>>
     Ok(wake)
 }
 
-fn open_pipe() -> io::Result<CaptureWake> {
+fn open_pipe() -> io::Result<StreamWake> {
     let mut descriptors = [-1; 2];
     // SAFETY: pipe writes the two descriptors to this array on success.
     if unsafe { libc::pipe(descriptors.as_mut_ptr()) } < 0 {
@@ -78,7 +78,7 @@ fn open_pipe() -> io::Result<CaptureWake> {
         }
     }
     WRITE_FD.store(write_end.into_raw_fd(), Relaxed);
-    Ok(CaptureWake(read_end.into_raw_fd()))
+    Ok(StreamWake(read_end.into_raw_fd()))
 }
 
 extern "C" fn request_stop(_: libc::c_int) {

@@ -1,9 +1,10 @@
 use crate::{
     audio::{
         dsp::CrossfeedMode,
-        encoder::{BitDepth, Bitrate, ChannelMode, SampleRate},
+        encoder::ldac::{BitDepth, Bitrate, BitrateMode, ChannelMode},
+        pcm::SampleRate,
     },
-    playback::{BitrateMode, StreamConfig},
+    playback::StreamConfig,
 };
 
 #[derive(Clone, Copy, PartialEq, Eq)]

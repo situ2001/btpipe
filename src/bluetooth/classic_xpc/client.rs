@@ -1,5 +1,5 @@
 use super::session::{self, Dictionary, DictionaryRef, Session};
-use crate::{audio::wake, bluetooth::public::connect_paired_device};
+use crate::{bluetooth::public::connect_paired_device, stream_wake};
 use coreaudio_sys::{
     AudioObjectGetPropertyData, AudioObjectGetPropertyDataSize, AudioObjectID,
     AudioObjectPropertyAddress, CFRelease, CFStringGetCString, CFStringGetLength,
@@ -100,7 +100,7 @@ pub(super) fn open(
         release_system_audio(&session, address, &peer, deadline)?;
     }
 
-    wake::check_stop()?;
+    stream_wake::check_stop()?;
     let mut channel = Dictionary::new()?;
     channel.set_uuid(PEER_ID, &peer.id);
     channel.set_integer(PSM, i64::from(psm));
@@ -186,7 +186,7 @@ fn release_system_audio(
     let prefix = address.to_string_lossy().replace(':', "-");
     let mut published = audio_device_exists(&prefix)?;
     if !peer.link_active && !published {
-        wake::check_stop()?;
+        stream_wake::check_stop()?;
         connect_paired_device(&prefix)?;
         wait_for_audio_device(&prefix, true, deadline)?;
         published = true;
@@ -197,7 +197,7 @@ fn release_system_audio(
         let mut options = Dictionary::new()?;
         options.set_integer(c"kCBCancelConnectOptionForce", 1);
         args.set_dictionary(OPTIONS, &options);
-        wake::check_stop()?;
+        stream_wake::check_stop()?;
         session.send(&message(Request::CancelPeerConnection, Some(&args))?)?;
         wait_for_audio_device(&prefix, false, deadline)?;
     }
@@ -206,7 +206,7 @@ fn release_system_audio(
 
 fn wait_for_audio_device(prefix: &str, published: bool, deadline: Instant) -> io::Result<()> {
     while audio_device_exists(prefix)? != published {
-        wake::check_stop()?;
+        stream_wake::check_stop()?;
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
             return Err(io::Error::new(

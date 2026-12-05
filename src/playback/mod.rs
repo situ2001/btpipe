@@ -8,16 +8,14 @@ use crate::{
     audio::{
         capture::{CaptureOptions, Input, SystemAudio},
         dsp::{CrossfeedMode, DspProcessor},
-        encoder::{
-            BitDepth, Bitrate, ChannelMode, Encoder, FRAMES_PER_BLOCK, Packet, PcmBlock,
-            SAMPLE_RATE, SAMPLES_PER_BLOCK, SampleRate, abr::Abr,
-        },
-        wake::{self, CaptureWake},
+        encoder::ldac::{BitDepth, Bitrate, BitrateMode, ChannelMode, Packet, StreamEncoder},
+        pcm::{FRAMES_PER_BLOCK, PcmBlock, SAMPLE_RATE, SAMPLES_PER_BLOCK, SampleRate},
     },
     bluetooth::{
         self, Backend, Channel, Device,
         avdtp::{Session, Sink},
     },
+    stream_wake::{self, StreamWake},
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -34,49 +32,6 @@ use tracing::{Level, debug, enabled, info, trace, warn};
 
 // Approximate local HAL fetch + LDAC packetization latency added on top of headset delay.
 const LOCAL_PIPELINE_LATENCY_TENTHS_MS: u16 = 200;
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
-pub enum BitrateMode {
-    Fixed(Bitrate),
-    #[default]
-    Auto,
-    AutoMin(Bitrate),
-}
-
-impl BitrateMode {
-    pub fn is_auto(self) -> bool {
-        matches!(self, Self::Auto | Self::AutoMin(_))
-    }
-
-    pub fn abr_floor(self) -> Option<Bitrate> {
-        match self {
-            Self::AutoMin(floor) => Some(floor),
-            Self::Fixed(_) | Self::Auto => None,
-        }
-    }
-
-    pub fn starting_bitrate(self) -> Bitrate {
-        match self {
-            Self::Fixed(rate) => rate,
-            Self::Auto => Abr::START_BITRATE,
-            Self::AutoMin(floor) => {
-                if floor.kbps() > Abr::START_BITRATE.kbps() {
-                    floor
-                } else {
-                    Abr::START_BITRATE
-                }
-            }
-        }
-    }
-
-    pub fn label(self, rate: SampleRate) -> String {
-        match self {
-            Self::Auto => "Auto".to_owned(),
-            Self::AutoMin(floor) => format!("Auto ≥ {}", floor.kbps_at(rate)),
-            Self::Fixed(bitrate) => format!("{} kbps", bitrate.kbps_at(rate)),
-        }
-    }
-}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
 pub struct StreamConfig {
@@ -192,7 +147,7 @@ pub fn stream_system_audio(
 ) -> io::Result<()> {
     input.preflight()?;
     raise_stream_thread_priority()?;
-    let wake = wake::watch_stop(matches!(backend, Backend::ClassicXpc { .. }))?;
+    let wake = stream_wake::watch_stop(matches!(backend, Backend::ClassicXpc { .. }))?;
     stream(
         query,
         backend,
@@ -203,7 +158,7 @@ pub fn stream_system_audio(
         report,
     )
     .or_else(|error| {
-        if error.kind() == io::ErrorKind::Interrupted && wake::stopping() {
+        if error.kind() == io::ErrorKind::Interrupted && stream_wake::stopping() {
             Ok(())
         } else {
             Err(error)
@@ -217,7 +172,7 @@ fn stream(
     input: Input,
     options: StreamOptions,
     controls: &Receiver<StreamConfig>,
-    wake: Option<&CaptureWake>,
+    wake: Option<&StreamWake>,
     report: &mut dyn FnMut(Event),
 ) -> io::Result<()> {
     let mut link = PlaybackLink::connect(query, backend, report)?;
@@ -240,7 +195,7 @@ fn stream(
     loop {
         let (next, duration) =
             link.with_output(config, follow_rate, report, |output, device| {
-                wake::check_stop()?;
+                stream_wake::check_stop()?;
                 let starting_capture = capture.is_none();
                 let capture = match capture.as_mut() {
                     Some(capture) => {
@@ -357,7 +312,7 @@ fn stream_public(
     modes: &[ChannelMode],
 ) -> io::Result<Option<StreamConfig>> {
     let wait = time_for_samples(FRAMES_PER_BLOCK as u64, output.config.sample_rate);
-    while !wake::stopping() {
+    while !stream_wake::stopping() {
         if let Some(next) = output.apply_controls(controls, rates, modes) {
             return Ok(Some(next));
         }
@@ -392,9 +347,7 @@ fn stream_public(
 struct LdacOutput<'session> {
     session: &'session mut Session,
     media: &'session Channel,
-    encoder: Encoder,
-    abr: Option<Abr>,
-    target: Bitrate,
+    encoder: StreamEncoder,
     config: StreamConfig,
     follow_rate: bool,
     sent_samples: u64,
@@ -426,12 +379,12 @@ impl PlaybackLink {
     fn connect(query: &str, backend: Backend, report: &mut dyn FnMut(Event)) -> io::Result<Self> {
         report(Event::Connecting);
         let device = bluetooth::paired_device(query)?;
-        wake::check_stop()?;
+        stream_wake::check_stop()?;
         let mut session = Session::connect(&device, backend)?;
-        wake::check_stop()?;
+        stream_wake::check_stop()?;
         report(Event::Negotiating);
         let sinks = session.sinks()?;
-        wake::check_stop()?;
+        stream_wake::check_stop()?;
         Ok(Self {
             device,
             session,
@@ -488,32 +441,27 @@ impl PlaybackLink {
         let device = &self.device;
         self.session
             .with_media(sink, device, rate, channel_mode, |session, media| {
-                let target = config.bitrate.starting_bitrate();
-                let abr = config
-                    .bitrate
-                    .is_auto()
-                    .then(|| Abr::new(config.bitrate.abr_floor()))
-                    .transpose()?;
-                let encoder = Encoder::with_format(
+                let encoder = StreamEncoder::new(
                     media.outgoing_mtu,
-                    target,
                     rate,
-                    config.bit_depth,
                     channel_mode,
+                    config.bit_depth,
+                    config.bitrate,
                 )?;
+                let target_kbps = encoder.target_kbps();
                 session.start()?;
                 debug!(
                     seid = sink.number(),
                     media_mtu = media.outgoing_mtu,
                     sample_rate = rate.hz(),
                     channel_mode = channel_mode.label(),
-                    initial_kbps = target.kbps_at(rate),
-                    adaptive = abr.is_some(),
+                    initial_kbps = target_kbps,
+                    adaptive = config.bitrate.is_auto(),
                     "LDAC stream started"
                 );
                 report(Event::Configured {
                     device: device.name.clone(),
-                    target_kbps: target.kbps_at(rate),
+                    target_kbps,
                     config,
                     endpoint: sink.number(),
                     media_mtu: media.outgoing_mtu,
@@ -523,8 +471,6 @@ impl PlaybackLink {
                     session,
                     media,
                     encoder,
-                    abr,
-                    target,
                     config,
                     follow_rate,
                     sent_samples: 0,
@@ -630,34 +576,17 @@ impl LdacOutput<'_> {
         }
         (self.report)(Event::SettingsChanged {
             config: self.config,
-            target_kbps: self.target.kbps_at(self.config.sample_rate),
+            target_kbps: self.encoder.target_kbps(),
         });
         None
     }
 
     fn set_encoder_settings(&mut self, next: StreamConfig) -> io::Result<()> {
-        let changed_mode = next.bitrate != self.config.bitrate;
-        let target = if changed_mode {
-            next.bitrate.starting_bitrate()
-        } else {
-            self.target
-        };
-        let abr = (changed_mode && next.bitrate.is_auto())
-            .then(|| Abr::new(next.bitrate.abr_floor()))
-            .transpose()?;
-        if next.bit_depth != self.config.bit_depth {
-            self.encoder.set_depth(next.bit_depth, target)?;
-        } else if changed_mode {
-            self.encoder.set_bitrate(target)?;
-        }
-        if changed_mode {
-            self.abr = abr;
-        }
+        self.encoder.set_quality(next.bit_depth, next.bitrate)?;
         if next.crossfeed != self.config.crossfeed {
             self.dsp = DspProcessor::new(self.config.sample_rate, next.crossfeed);
         }
         self.config = next;
-        self.target = target;
         Ok(())
     }
 
@@ -702,17 +631,12 @@ impl LdacOutput<'_> {
                 completed - started,
                 payload_bytes,
                 samples,
-                self.target.kbps_at(self.config.sample_rate),
+                self.encoder.target_kbps(),
             )
         {
             (self.report)(Event::TrendSample(sample));
         }
-        if let Some(abr) = &mut self.abr
-            && let Some(bitrate) =
-                abr.observe_send(&mut self.encoder, started, completed, samples)?
-        {
-            let target_kbps = bitrate.kbps_at(self.config.sample_rate);
-            self.target = bitrate;
+        if let Some(target_kbps) = self.encoder.observe_send(started, completed, samples)? {
             info!(target_kbps, "LDAC ABR: targeting {target_kbps} kbps");
             (self.report)(Event::BitrateChanged { target_kbps });
         }
@@ -737,7 +661,7 @@ impl LdacOutput<'_> {
 
     fn flush_trends(&mut self) {
         if let Some(trends) = &mut self.trends
-            && let Some(sample) = trends.finish(self.target.kbps_at(self.config.sample_rate))
+            && let Some(sample) = trends.finish(self.encoder.target_kbps())
         {
             (self.report)(Event::TrendSample(sample));
         }
@@ -769,7 +693,7 @@ impl LdacOutput<'_> {
 }
 
 fn encode_packet<'a>(
-    encoder: &'a mut Encoder,
+    encoder: &'a mut StreamEncoder,
     sent_samples: u64,
     block: &mut PcmBlock,
 ) -> io::Result<Option<Packet<'a>>> {

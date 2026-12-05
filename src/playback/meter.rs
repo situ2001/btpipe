@@ -1,5 +1,5 @@
 use super::spectrum::{SPECTRUM_BANDS, SpectrumAnalyzer};
-use crate::audio::encoder::PcmBlock;
+use crate::audio::pcm::PcmBlock;
 use serde::{Deserialize, Serialize};
 
 pub(crate) const FLOOR_DB: f32 = -60.0;
@@ -137,7 +137,7 @@ fn linear_to_db(amplitude: f32) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::audio::encoder::SAMPLES_PER_BLOCK;
+    use crate::audio::pcm::SAMPLES_PER_BLOCK;
 
     #[test]
     fn measures_stereo_peak_rms_and_clip_count() {

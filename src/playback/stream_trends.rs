@@ -1,4 +1,4 @@
-use crate::audio::encoder::SampleRate;
+use crate::audio::pcm::SampleRate;
 use serde::{Deserialize, Serialize};
 use std::time::{Duration, Instant};
 

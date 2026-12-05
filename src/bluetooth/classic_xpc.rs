@@ -303,7 +303,10 @@ impl PacketSocket {
 )]
 mod tests {
     use super::*;
-    use crate::audio::encoder::{Bitrate, Encoder, SAMPLES_PER_BLOCK};
+    use crate::audio::{
+        encoder::ldac::{BitDepth, Bitrate, BitrateMode, ChannelMode, StreamEncoder},
+        pcm::{SAMPLES_PER_BLOCK, SampleRate},
+    };
 
     fn media_pair() -> (PacketSocket, UnixStream) {
         let (stream, peer) = UnixStream::pair().unwrap();
@@ -362,7 +365,14 @@ mod tests {
         let media = writer.live_media().unwrap();
         let (signal, _peer) = UnixStream::pair().unwrap();
         let (wake, _notify) = io::pipe().unwrap();
-        let mut encoder = Encoder::new(895, Bitrate::DEFAULT).unwrap();
+        let mut encoder = StreamEncoder::new(
+            895,
+            SampleRate::default(),
+            ChannelMode::default(),
+            BitDepth::default(),
+            BitrateMode::Fixed(Bitrate::DEFAULT),
+        )
+        .unwrap();
         let mut pcm = [0.0; SAMPLES_PER_BLOCK];
         let (mut seq, mut ts) = (0u16, 0u32);
         let mut previous = Vec::new();
