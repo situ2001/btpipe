@@ -1,17 +1,13 @@
 name: Homebrew bottle
 
 on:
-  push:
-    paths:
-      - .github/workflows/homebrew.yml
-      - Formula/btpipe.rb
-      - Bottles/**
-  pull_request:
-    paths:
-      - .github/workflows/homebrew.yml
-      - Formula/btpipe.rb
-      - Bottles/**
   workflow_dispatch:
+    inputs:
+      tap_ref:
+        description: Branch or commit in situ2001/homebrew-tap
+        default: main
+        required: true
+        type: string
 
 permissions:
   contents: read
@@ -27,6 +23,9 @@ jobs:
     steps:
       - uses: actions/checkout@v6
         with:
+          repository: situ2001/homebrew-tap
+          ref: ${{ inputs.tap_ref }}
+          ssh-key: ${{ secrets.HOMEBREW_TAP_READ_KEY }}
           persist-credentials: false
 
       - name: Build formula and create bottle
@@ -34,10 +33,10 @@ jobs:
         env:
           HOMEBREW_GITHUB_API_TOKEN: ${{ github.token }}
         run: |
-          formula=situ2001/btpipe/btpipe
+          formula=situ2001/tap/btpipe
           brew --version
           GH_TOKEN="$HOMEBREW_GITHUB_API_TOKEN" gh auth setup-git --hostname github.com
-          brew tap situ2001/btpipe "$GITHUB_WORKSPACE"
+          brew tap situ2001/tap "$GITHUB_WORKSPACE"
           brew install --build-bottle "$formula"
           mkdir bottle-output
           cd bottle-output
@@ -53,29 +52,3 @@ jobs:
           name: btpipe-homebrew-bottle
           path: bottle-output/
           if-no-files-found: error
-
-  install-bottle:
-    name: Install on ${{ matrix.runner }}
-    runs-on: ${{ matrix.runner }}
-    strategy:
-      matrix:
-        runner: [macos-15, macos-26]
-    steps:
-      - uses: actions/checkout@v6
-        with:
-          persist-credentials: false
-
-      - name: Install from the tap and launch the CLI
-        shell: bash
-        run: |
-          formula=situ2001/btpipe/btpipe
-          gatekeeper=$(/usr/sbin/spctl --status)
-          printf 'Gatekeeper before installation: %s\n' "$gatekeeper"
-          test "$gatekeeper" = 'assessments enabled'
-          brew tap situ2001/btpipe "$GITHUB_WORKSPACE"
-          brew install "$formula"
-          prefix=$(brew --prefix "$formula")
-          jq -e '.poured_from_bottle == true' "$prefix/INSTALL_RECEIPT.json"
-          codesign --verify --strict --verbose=2 "$prefix/bin/btpipe"
-          codesign --display --verbose=2 "$prefix/bin/btpipe" 2>&1 | grep -Fx 'Signature=adhoc'
-          btpipe --help

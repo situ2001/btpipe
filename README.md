@@ -8,9 +8,10 @@ Requires an Apple Silicon Mac (macOS 15 or later for the Homebrew bottle) and a 
 
 ### Homebrew
 
+Configure Git access to [situ2001/homebrew-tap](https://github.com/situ2001/homebrew-tap), then install:
+
 ```sh
-brew tap situ2001/btpipe https://github.com/situ2001/btpipe.git
-brew install situ2001/btpipe/btpipe
+brew install situ2001/tap/btpipe
 btpipe
 ```
 
