@@ -1,5 +1,5 @@
 use super::{
-    avdtp::REQUEST_TIMEOUT,
+    REQUEST_TIMEOUT,
     classic_xpc::{Channel, Role},
 };
 use std::{ffi::CStr, io, os::fd::BorrowedFd};
@@ -58,12 +58,12 @@ pub enum VolumeCommand {
     Set(u8),
 }
 
-pub struct VolumeChannel {
+pub struct ControlChannel {
     channel: Channel,
     received: Vec<u8>,
 }
 
-impl VolumeChannel {
+impl ControlChannel {
     pub fn open(address: &CStr) -> io::Result<Self> {
         let (channel, _) = Channel::open(address, AVCTP_PSM, Role::Avrcp, REQUEST_TIMEOUT)
             .map_err(|error| {

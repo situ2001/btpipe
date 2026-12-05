@@ -2,7 +2,7 @@ use super::{ACCENT, labeled, padded_panel, settings, terminal_text};
 use crate::{
     audio::capture::Input,
     bluetooth::avdtp::Sink,
-    playback::{VolumeState, meter::FLOOR_DB},
+    playback::{VolumeState, telemetry::FLOOR_DB},
     tui::{
         app::{Active, App, MeterState, Phase},
         process::Operation,
@@ -411,7 +411,7 @@ fn probe_lines(lines: &mut Vec<Line<'_>>, sinks: &[Sink]) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::playback::LevelReading;
+    use crate::playback::telemetry::LevelReading;
     use std::time::Instant;
 
     #[test]

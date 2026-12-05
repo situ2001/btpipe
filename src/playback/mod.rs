@@ -1,14 +1,14 @@
+mod contract;
 mod live_pump;
-pub(crate) mod meter;
-pub(crate) mod spectrum;
-mod stream_trends;
-mod volume;
+mod priority;
+mod remote;
+pub(crate) mod telemetry;
 
 use crate::{
     audio::{
         capture::{CaptureOptions, Input, SystemAudio},
-        dsp::{CrossfeedMode, DspProcessor},
-        encoder::ldac::{BitDepth, Bitrate, BitrateMode, ChannelMode, Packet, StreamEncoder},
+        dsp::DspProcessor,
+        encoder::ldac::{Bitrate, BitrateMode, ChannelMode, Packet, StreamEncoder},
         pcm::{FRAMES_PER_BLOCK, PcmBlock, SAMPLE_RATE, SAMPLES_PER_BLOCK, SampleRate},
     },
     bluetooth::{
@@ -17,89 +17,19 @@ use crate::{
     },
     stream_wake::{self, StreamWake},
 };
-use serde::{Deserialize, Serialize};
+pub(crate) use contract::{Event, StreamConfig, StreamOptions, VolumeState};
+use priority::raise_stream_thread_priority;
 use std::{
     f64::consts::TAU,
     io,
     sync::mpsc::Receiver,
     time::{Duration, Instant},
 };
-pub(crate) use meter::LevelReading;
-use meter::LevelMeter;
-use stream_trends::StreamTrends;
-pub(crate) use stream_trends::TrendSample;
+use telemetry::{LevelMeter, StreamTrends};
 use tracing::{Level, debug, enabled, info, trace, warn};
 
 // Approximate local HAL fetch + LDAC packetization latency added on top of headset delay.
 const LOCAL_PIPELINE_LATENCY_TENTHS_MS: u16 = 200;
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
-pub struct StreamConfig {
-    pub sample_rate: SampleRate,
-    pub bit_depth: BitDepth,
-    pub bitrate: BitrateMode,
-    #[serde(default)]
-    pub channel_mode: ChannelMode,
-    #[serde(default)]
-    pub crossfeed: CrossfeedMode,
-}
-
-#[derive(Clone, Copy, Debug, Default)]
-pub struct StreamOptions {
-    pub config: StreamConfig,
-    pub follow_rate: bool,
-    pub auto_output: bool,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
-pub(crate) enum VolumeState {
-    Hardware { level: u8 },
-    Software,
-}
-
-#[derive(Deserialize, Serialize)]
-pub(crate) enum Event {
-    Connecting,
-    Negotiating,
-    Configured {
-        device: String,
-        target_kbps: u32,
-        config: StreamConfig,
-        endpoint: u8,
-        media_mtu: u16,
-    },
-    AvailableRates(Vec<SampleRate>),
-    AvailableChannelModes(Vec<ChannelMode>),
-    StartingTap,
-    CaptureReady {
-        input: Input,
-        source_rate_hz: u32,
-    },
-    SourceRateChanged {
-        source_rate_hz: u32,
-    },
-    WaitingForAudio(Input),
-    DelayReported {
-        delay_tenths_ms: u16,
-    },
-    VolumeChanged(VolumeState),
-    AudioLevel(LevelReading),
-    Progress {
-        sent: Duration,
-    },
-    SettingsChanged {
-        config: StreamConfig,
-        target_kbps: u32,
-    },
-    SettingsRejected(String),
-    BitrateChanged {
-        target_kbps: u32,
-    },
-    TrendSample(TrendSample),
-    Closed {
-        sent: Duration,
-    },
-}
 
 pub fn play_test_tone(
     query: &str,
@@ -243,7 +173,7 @@ fn stream(
                 output.flush_delay_report(Some(capture));
                 if let Some(wake) = wake {
                     if starting_capture {
-                        match volume::VolumeSync::start(device, matches!(input, Input::Hal)) {
+                        match remote::RemoteControl::start(device, matches!(input, Input::Hal)) {
                             Ok((sync, rx)) => {
                                 _volume = Some(sync);
                                 volume_rx = Some(rx);
@@ -277,30 +207,6 @@ fn stream(
         config = next;
     }
     report(Event::Closed { sent });
-    Ok(())
-}
-
-fn raise_stream_thread_priority() -> io::Result<()> {
-    // SAFETY: SCHED_OTHER is a valid POSIX scheduler policy on macOS.
-    let priority = unsafe { libc::sched_get_priority_max(libc::SCHED_OTHER) };
-    if priority == -1 {
-        return Err(io::Error::other(format!(
-            "could not get the maximum time-sharing priority: {}",
-            io::Error::last_os_error()
-        )));
-    }
-    // SAFETY: sched_param contains an integer and reserved bytes, which may be zero.
-    let mut params = unsafe { std::mem::zeroed::<libc::sched_param>() };
-    params.sched_priority = priority;
-    // SAFETY: The calling pthread is live, and params holds a valid SCHED_OTHER priority.
-    let status =
-        unsafe { libc::pthread_setschedparam(libc::pthread_self(), libc::SCHED_OTHER, &params) };
-    if status != 0 {
-        return Err(io::Error::other(format!(
-            "could not set the stream thread's time-sharing priority: {}",
-            io::Error::from_raw_os_error(status)
-        )));
-    }
     Ok(())
 }
 

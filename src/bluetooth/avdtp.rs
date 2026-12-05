@@ -1,4 +1,4 @@
-use super::{Backend, Channel, Device};
+use super::{Backend, Channel, Device, REQUEST_TIMEOUT};
 use crate::{
     audio::{encoder::ldac::ChannelMode, pcm::SampleRate},
     stream_wake,
@@ -72,7 +72,6 @@ const LOCAL_RATES: u8 = frequency_bit(SampleRate::Hz44100)
     | frequency_bit(SampleRate::Hz48000)
     | frequency_bit(SampleRate::Hz88200)
     | frequency_bit(SampleRate::Hz96000);
-pub(crate) const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Debug)]
 struct Rejection {

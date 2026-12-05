@@ -1,8 +1,7 @@
-use super::spectrum::{SPECTRUM_BANDS, SpectrumAnalyzer};
+use super::{FLOOR_DB, SPECTRUM_BANDS, spectrum::SpectrumAnalyzer};
 use crate::audio::pcm::PcmBlock;
 use serde::{Deserialize, Serialize};
 
-pub(crate) const FLOOR_DB: f32 = -60.0;
 const EMIT_RATE_HZ: u32 = 20;
 
 #[derive(Clone, Copy, Debug, PartialEq, Deserialize, Serialize)]
@@ -36,7 +35,7 @@ impl Default for LevelReading {
     }
 }
 
-pub(super) struct LevelMeter {
+pub(in crate::playback) struct LevelMeter {
     left_peak: f32,
     right_peak: f32,
     left_sum_sq: f64,
@@ -47,7 +46,7 @@ pub(super) struct LevelMeter {
 }
 
 impl LevelMeter {
-    pub(super) fn new() -> Self {
+    pub(in crate::playback) fn new() -> Self {
         Self {
             left_peak: 0.0,
             right_peak: 0.0,
@@ -59,12 +58,12 @@ impl LevelMeter {
         }
     }
 
-    pub(super) fn reset(&mut self) {
+    pub(in crate::playback) fn reset(&mut self) {
         self.clear_window();
         self.spectrum.reset();
     }
 
-    pub(super) fn observe(
+    pub(in crate::playback) fn observe(
         &mut self,
         block: &PcmBlock,
         sample_rate_hz: u32,

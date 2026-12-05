@@ -1,5 +1,5 @@
 use crate::bluetooth::{
-    avdtp::REQUEST_TIMEOUT,
+    REQUEST_TIMEOUT,
     avrcp::{MAX_VOLUME, VolumeCommand, VolumeReply},
 };
 use std::{io, time::Instant};

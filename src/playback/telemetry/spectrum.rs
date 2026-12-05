@@ -1,10 +1,10 @@
+use super::FLOOR_DB;
 use crate::audio::pcm::PcmBlock;
 use std::f32::consts::TAU;
 
 pub(crate) const SPECTRUM_BANDS: usize = 24;
 pub(crate) const AUDIBLE_HI_RES_SPLIT: usize = 20;
 const FFT_SIZE: usize = 1024;
-const FLOOR_DB: f32 = -60.0;
 const MIN_FREQ_HZ: f32 = 30.0;
 const AUDIBLE_MAX_HZ: f32 = 20_000.0;
 const ULTRASONIC_START_HZ: f32 = 20_500.0;
@@ -115,13 +115,7 @@ impl SpectrumAnalyzer {
     }
 }
 
-fn fill_log_bands(
-    magnitudes: &[f32],
-    bin_hz: f32,
-    low_hz: f32,
-    high_hz: f32,
-    output: &mut [i8],
-) {
+fn fill_log_bands(magnitudes: &[f32], bin_hz: f32, low_hz: f32, high_hz: f32, output: &mut [i8]) {
     let count = output.len();
     let max_bin = magnitudes.len() - 1;
     let ratio = high_hz / low_hz;
@@ -236,9 +230,7 @@ mod tests {
             "expected 28 kHz ultrasonic peak near 0 dB, got {hi_ultrasonic:?}"
         );
         assert!(
-            hi_bands[AUDIBLE_HI_RES_SPLIT..]
-                .iter()
-                .any(|&db| db >= -3),
+            hi_bands[AUDIBLE_HI_RES_SPLIT..].iter().any(|&db| db >= -3),
             "expected energy in ultrasonic bands: {:?}",
             &hi_bands[AUDIBLE_HI_RES_SPLIT..]
         );

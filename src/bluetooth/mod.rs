@@ -6,6 +6,8 @@ mod public;
 pub(crate) use self::public::{device_inventory, paired_devices};
 use std::{ffi::CString, io, time::Duration};
 
+pub(crate) const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
+
 #[derive(Clone)]
 pub struct Device {
     pub address: String,

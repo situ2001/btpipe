@@ -1,4 +1,4 @@
-use crate::playback::TrendSample;
+use crate::playback::telemetry::TrendSample;
 use std::{collections::BTreeMap, time::Instant};
 
 pub(super) const HISTORY_SECONDS: usize = 30;

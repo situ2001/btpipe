@@ -7,7 +7,7 @@ use crate::{
     audio::hal::HalVolume,
     bluetooth::{
         Device,
-        avrcp::{AvrcpEvent, VolumeChannel, VolumeCommand},
+        avrcp::{AvrcpEvent, ControlChannel, VolumeCommand},
     },
     stream_wake,
 };
@@ -22,12 +22,12 @@ use std::{
 };
 use tracing::warn;
 
-pub(super) struct VolumeSync {
+pub(super) struct RemoteControl {
     stop: UnixStream,
     worker: Option<JoinHandle<()>>,
 }
 
-impl VolumeSync {
+impl RemoteControl {
     pub(super) fn start(
         device: &Device,
         sync_hal_volume: bool,
@@ -41,18 +41,14 @@ impl VolumeSync {
             .name("avrcp-control".into())
             .spawn(move || {
                 let run = || {
-                    let channel = VolumeChannel::open(&address)?;
-                    if !sync_hal_volume {
-                        return run_media_only(channel, &events);
-                    }
-                    let hal = HalVolume::open(notifier)?;
-                    Worker {
-                        hal,
-                        channel,
-                        state_tx: state_tx.clone(),
-                        last_level: None,
-                    }
-                    .run(&events)
+                    let channel = ControlChannel::open(&address)?;
+                    let hal = if sync_hal_volume {
+                        Some(HalVolume::open(notifier)?)
+                    } else {
+                        drop(notifier);
+                        None
+                    };
+                    run(channel, &events, hal, &state_tx)
                 };
                 if let Err(error) = run() {
                     if sync_hal_volume {
@@ -72,7 +68,7 @@ impl VolumeSync {
     }
 }
 
-impl Drop for VolumeSync {
+impl Drop for RemoteControl {
     fn drop(&mut self) {
         // A write shutdown wakes the receiver even while the property listener
         // owns a duplicate of this endpoint.
@@ -80,28 +76,41 @@ impl Drop for VolumeSync {
         if let Some(worker) = self.worker.take()
             && worker.join().is_err()
         {
-            warn!("Bluetooth volume worker panicked");
+            warn!("Bluetooth AVRCP worker panicked");
         }
     }
 }
 
-struct Worker {
+struct HardwareVolume<'a> {
     hal: HalVolume,
-    channel: VolumeChannel,
-    state_tx: Sender<VolumeState>,
+    state_tx: &'a Sender<VolumeState>,
     last_level: Option<u8>,
 }
 
-impl VolumeIo for Worker {
+impl<'state> HardwareVolume<'state> {
+    fn peer<'a>(&'a mut self, channel: &'a ControlChannel) -> VolumePeer<'a, 'state> {
+        VolumePeer {
+            hardware: self,
+            channel,
+        }
+    }
+}
+
+struct VolumePeer<'a, 'state> {
+    hardware: &'a mut HardwareVolume<'state>,
+    channel: &'a ControlChannel,
+}
+
+impl VolumeIo for VolumePeer<'_, '_> {
     fn scalar(&self) -> io::Result<f32> {
-        self.hal.scalar()
+        self.hardware.hal.scalar()
     }
 
     fn commit(&mut self, expected: f32, level: u8) -> io::Result<bool> {
-        let committed = self.hal.commit(expected, level)?;
-        if committed && self.last_level != Some(level) {
-            self.last_level = Some(level);
-            let _ = self.state_tx.send(VolumeState::Hardware { level });
+        let committed = self.hardware.hal.commit(expected, level)?;
+        if committed && self.hardware.last_level != Some(level) {
+            self.hardware.last_level = Some(level);
+            let _ = self.hardware.state_tx.send(VolumeState::Hardware { level });
             stream_wake::notify();
         }
         Ok(committed)
@@ -113,72 +122,74 @@ impl VolumeIo for Worker {
     }
 }
 
-impl Worker {
-    fn run(mut self, mut events: &UnixStream) -> io::Result<()> {
-        let mut sync = VolumeSession::start(&mut self)?;
-        loop {
-            let timeout = sync.deadline().map_or(-1, |deadline| {
+fn run(
+    mut channel: ControlChannel,
+    mut events: &UnixStream,
+    hal: Option<HalVolume>,
+    state_tx: &Sender<VolumeState>,
+) -> io::Result<()> {
+    let mut volume = hal
+        .map(|hal| {
+            let mut hardware = HardwareVolume {
+                hal,
+                state_tx,
+                last_level: None,
+            };
+            let sync = VolumeSession::start(&mut hardware.peer(&channel))?;
+            Ok::<_, io::Error>((sync, hardware))
+        })
+        .transpose()?;
+    loop {
+        let timeout = volume
+            .as_ref()
+            .and_then(|(sync, _)| sync.deadline())
+            .map_or(-1, |deadline| {
                 deadline
                     .saturating_duration_since(Instant::now())
                     .as_nanos()
                     .div_ceil(1_000_000) as c_int
             });
-            let (local_ready, avrcp_ready) = poll_pair(events, &self.channel, timeout)?;
-            if local_ready {
-                let mut wakeups = [0; 256];
-                if events.read(&mut wakeups)? == 0 {
-                    return Ok(());
-                }
-                sync.local_changed(&mut self)?;
-            }
-            if avrcp_ready {
-                self.channel.read()?;
-                while let Some(event) = self.channel.next_event()? {
-                    match event {
-                        AvrcpEvent::Volume(label, reply) => {
-                            if let Err(error) = sync.handle_reply(&mut self, label, reply) {
-                                if error.kind() == io::ErrorKind::Unsupported {
-                                    // Keep serving AVRCP media keys even if absolute volume is rejected.
-                                    let _ = self.state_tx.send(VolumeState::Software);
-                                    stream_wake::notify();
-                                    drop(self.hal);
-                                    return run_media_only(self.channel, events);
-                                }
-                                return Err(error);
-                            }
-                        }
-                        AvrcpEvent::MediaKey(key) => media_keys::dispatch(key),
-                    }
-                }
-            }
-            sync.check_deadline(Instant::now())?;
-        }
-    }
-}
-
-fn run_media_only(mut channel: VolumeChannel, mut events: &UnixStream) -> io::Result<()> {
-    loop {
-        let (local_ready, avrcp_ready) = poll_pair(events, &channel, -1)?;
+        let (local_ready, avrcp_ready) = poll_pair(events, &channel, timeout)?;
         if local_ready {
             let mut wakeups = [0; 256];
             if events.read(&mut wakeups)? == 0 {
                 return Ok(());
             }
+            if let Some((sync, hardware)) = &mut volume {
+                sync.local_changed(&mut hardware.peer(&channel))?;
+            }
         }
         if avrcp_ready {
             channel.read()?;
             while let Some(event) = channel.next_event()? {
-                if let AvrcpEvent::MediaKey(key) = event {
-                    media_keys::dispatch(key);
+                match event {
+                    AvrcpEvent::Volume(label, reply) => {
+                        if let Some((sync, hardware)) = &mut volume
+                            && let Err(error) =
+                                sync.handle_reply(&mut hardware.peer(&channel), label, reply)
+                        {
+                            if error.kind() != io::ErrorKind::Unsupported {
+                                return Err(error);
+                            }
+                            let _ = state_tx.send(VolumeState::Software);
+                            stream_wake::notify();
+                            volume = None;
+                            break;
+                        }
+                    }
+                    AvrcpEvent::MediaKey(key) => media_keys::dispatch(key),
                 }
             }
+        }
+        if let Some((sync, _)) = &volume {
+            sync.check_deadline(Instant::now())?;
         }
     }
 }
 
 fn poll_pair(
     events: &UnixStream,
-    channel: &VolumeChannel,
+    channel: &ControlChannel,
     timeout: c_int,
 ) -> io::Result<(bool, bool)> {
     loop {

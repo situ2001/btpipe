@@ -2,7 +2,7 @@ mod client;
 mod session;
 mod socket;
 
-use super::avdtp::{REQUEST_TIMEOUT, stream_packet_len};
+use super::{REQUEST_TIMEOUT, avdtp::stream_packet_len};
 use session::Session;
 pub(crate) use socket::{MEDIA, SIGNAL, WAKE, poll_live};
 use std::{
