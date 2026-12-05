@@ -1,7 +1,7 @@
 use crate::{
-    audio::wake,
     bluetooth::avdtp::Sink,
     playback::{self, StreamConfig},
+    stream_wake,
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -28,7 +28,7 @@ pub(crate) fn controls(enabled: bool) -> io::Result<mpsc::Receiver<StreamConfig>
                         if sender.send(config).is_err() {
                             break;
                         }
-                        wake::notify();
+                        stream_wake::notify();
                     }
                     Err(error) => tracing::warn!(%error, "Invalid stream settings command"),
                 }

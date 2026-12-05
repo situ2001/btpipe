@@ -4,10 +4,11 @@ use crate::{
     audio::{
         capture::Input,
         dsp::{CrossfeedMode, EqPreset, load_autoeq_file},
-        encoder::{BitDepth, Bitrate, ChannelMode, SampleRate},
+        encoder::ldac::{BitDepth, Bitrate, BitrateMode, ChannelMode},
+        pcm::SampleRate,
     },
     bluetooth::{self, Backend, avdtp::Session},
-    playback::{self, BitrateMode, StreamConfig, StreamOptions},
+    playback::{self, StreamConfig, StreamOptions},
     tui::{
         self,
         protocol::{self, Event},

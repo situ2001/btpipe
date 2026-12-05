@@ -1,7 +1,7 @@
 use super::{Backend, Channel, Device};
-use crate::audio::{
-    encoder::{ChannelMode, SampleRate},
-    wake,
+use crate::{
+    audio::{encoder::ldac::ChannelMode, pcm::SampleRate},
+    stream_wake,
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -198,7 +198,7 @@ impl Session {
         let discovery = self.request(DISCOVER, &[])?;
         discovered_sinks(&discovery)?
             .map(|(seid, busy)| {
-                wake::check_stop()?;
+                stream_wake::check_stop()?;
                 let caps = self.request(GET_CAPABILITIES, &[seid])?;
                 Ok(Sink {
                     seid,
@@ -234,7 +234,7 @@ impl Session {
 
         let mut media = None;
         let result = (|| {
-            wake::check_stop()?;
+            stream_wake::check_stop()?;
             self.request(OPEN, &[sink.seid])?;
             self.endpoint = Some(Endpoint {
                 seid: sink.seid,
@@ -264,7 +264,7 @@ impl Session {
         else {
             panic!("AVDTP START requires an open endpoint");
         };
-        wake::check_stop()?;
+        stream_wake::check_stop()?;
         self.request(START, &[seid])?;
         Ok(())
     }
@@ -459,7 +459,7 @@ fn configure_endpoint(
         let deadline = Instant::now() + REQUEST_TIMEOUT;
         let mut last_probe = "no DISCOVER response";
         loop {
-            wake::check_stop()?;
+            stream_wake::check_stop()?;
             if Instant::now() >= deadline {
                 return Err(io::Error::new(
                     io::ErrorKind::TimedOut,
@@ -491,10 +491,12 @@ fn configure_endpoint(
                 }
                 Err(error) => return Err(error),
             };
-            crate::run_loop::wait_until(deadline.min(Instant::now() + wake::STOP_CHECK_INTERVAL));
+            crate::run_loop::wait_until(
+                deadline.min(Instant::now() + stream_wake::STOP_CHECK_INTERVAL),
+            );
         }
     }
-    wake::check_stop()?;
+    stream_wake::check_stop()?;
     let mut body = vec![seid, LOCAL_SEID];
     body.extend(codec_config(
         frequency_bit(rate),

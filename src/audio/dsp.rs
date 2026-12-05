@@ -1,4 +1,4 @@
-use super::encoder::{PcmBlock, SampleRate};
+use super::pcm::{PcmBlock, SampleRate};
 use serde::{Deserialize, Serialize};
 use std::{f64::consts::TAU, fs, io, path::Path};
 
@@ -422,7 +422,7 @@ impl DspProcessor {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::audio::encoder::SAMPLES_PER_BLOCK;
+    use crate::audio::pcm::SAMPLES_PER_BLOCK;
 
     #[test]
     fn parses_autoeq_parametric_text_including_shelves_and_disabled_bands() {

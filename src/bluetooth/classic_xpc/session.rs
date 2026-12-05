@@ -1,4 +1,4 @@
-use crate::audio::wake;
+use crate::stream_wake;
 use block2::{Block, RcBlock};
 use std::{
     ffi::{CStr, c_char, c_int, c_void},
@@ -148,9 +148,9 @@ pub(super) fn receive<Value>(
     operation: &str,
 ) -> io::Result<Value> {
     loop {
-        wake::check_stop()?;
+        stream_wake::check_stop()?;
         let remaining = deadline.saturating_duration_since(Instant::now());
-        match receiver.recv_timeout(remaining.min(wake::STOP_CHECK_INTERVAL)) {
+        match receiver.recv_timeout(remaining.min(stream_wake::STOP_CHECK_INTERVAL)) {
             Ok(value) => return Ok(value),
             Err(RecvTimeoutError::Timeout) if Instant::now() < deadline => continue,
             Err(error) => {

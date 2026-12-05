@@ -228,12 +228,12 @@ impl PublicChannel {
                 && !state.closed.get()
                 && Instant::now() < deadline
             {
-                crate::audio::wake::check_stop()?;
+                crate::stream_wake::check_stop()?;
                 crate::run_loop::wait_until(
-                    deadline.min(Instant::now() + crate::audio::wake::STOP_CHECK_INTERVAL),
+                    deadline.min(Instant::now() + crate::stream_wake::STOP_CHECK_INTERVAL),
                 );
             }
-            crate::audio::wake::check_stop()?;
+            crate::stream_wake::check_stop()?;
             if state.closed.get() {
                 return Err(channel_closed());
             }

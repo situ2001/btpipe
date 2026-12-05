@@ -4,11 +4,12 @@ mod sync;
 use self::sync::{VolumeIo, VolumeSession};
 use super::VolumeState;
 use crate::{
-    audio::{hal::HalVolume, wake},
+    audio::hal::HalVolume,
     bluetooth::{
         Device,
         avrcp::{AvrcpEvent, VolumeChannel, VolumeCommand},
     },
+    stream_wake,
 };
 use std::{
     ffi::c_int,
@@ -56,7 +57,7 @@ impl VolumeSync {
                 if let Err(error) = run() {
                     if sync_hal_volume {
                         let _ = state_tx.send(VolumeState::Software);
-                        wake::notify();
+                        stream_wake::notify();
                     }
                     warn!(%error, "Bluetooth AVRCP worker ended");
                 }
@@ -101,7 +102,7 @@ impl VolumeIo for Worker {
         if committed && self.last_level != Some(level) {
             self.last_level = Some(level);
             let _ = self.state_tx.send(VolumeState::Hardware { level });
-            wake::notify();
+            stream_wake::notify();
         }
         Ok(committed)
     }
@@ -139,7 +140,7 @@ impl Worker {
                                 if error.kind() == io::ErrorKind::Unsupported {
                                     // Keep serving AVRCP media keys even if absolute volume is rejected.
                                     let _ = self.state_tx.send(VolumeState::Software);
-                                    wake::notify();
+                                    stream_wake::notify();
                                     drop(self.hal);
                                     return run_media_only(self.channel, events);
                                 }

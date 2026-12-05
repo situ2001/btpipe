@@ -1,8 +1,8 @@
 use super::protocol::Event;
 use crate::{
-    audio::capture::Input,
+    audio::{capture::Input, encoder::ldac::BitrateMode},
     bluetooth::Backend,
-    playback::{BitrateMode, StreamConfig},
+    playback::StreamConfig,
 };
 use clap::ValueEnum;
 use std::{
