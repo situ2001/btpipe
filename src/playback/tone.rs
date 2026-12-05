@@ -1,0 +1,48 @@
+use super::{
+    Event, StreamConfig,
+    link::PlaybackLink,
+    pipeline::{Output, time_for_samples},
+};
+use crate::{
+    audio::{
+        encoder::ldac::{Bitrate, BitrateMode},
+        pcm::{FRAMES_PER_BLOCK, SAMPLE_RATE, SAMPLES_PER_BLOCK},
+    },
+    bluetooth::Backend,
+};
+use std::{f64::consts::TAU, io, time::Instant};
+
+pub(crate) fn play_test_tone(
+    query: &str,
+    backend: Backend,
+    report: &mut dyn FnMut(Event),
+) -> io::Result<()> {
+    const TONE_FRAMES: usize = 2 * SAMPLE_RATE as usize;
+    const TONE_HZ: f64 = 440.0;
+    const AMPLITUDE: f32 = 0.2;
+
+    let mut link = PlaybackLink::connect(query, backend, report)?;
+    let config = StreamConfig {
+        bitrate: BitrateMode::Fixed(Bitrate::DEFAULT),
+        ..StreamConfig::default()
+    };
+    let sent = link.with_stream(config, report, |media, encoder, _, _, report| {
+        let mut driver = media.drive(None)?;
+        let mut output = Output::new(config, encoder, report, None);
+        let phase_per_frame = TAU * TONE_HZ / f64::from(SAMPLE_RATE);
+        let start = Instant::now();
+        let mut block = [0.0; SAMPLES_PER_BLOCK];
+        for first_frame in (0..TONE_FRAMES).step_by(FRAMES_PER_BLOCK) {
+            for (offset, frame) in block.as_chunks_mut::<2>().0.iter_mut().enumerate() {
+                let phase = (first_frame + offset) as f64 * phase_per_frame;
+                *frame = [phase.sin() as f32 * AMPLITUDE; 2];
+            }
+            driver.wait_until(start + time_for_samples(first_frame as u64, config.sample_rate))?;
+            output.send_tone_block(&mut driver, &mut block)?;
+        }
+        driver.wait_until(start + time_for_samples(TONE_FRAMES as u64, config.sample_rate))?;
+        Ok(output.sent_duration())
+    })?;
+    report(Event::Closed { sent });
+    Ok(())
+}

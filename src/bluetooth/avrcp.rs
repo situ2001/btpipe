@@ -20,7 +20,7 @@ const OP_BACKWARD: u8 = 0x4c;
 const REGISTER_NOTIFICATION: u8 = 0x31;
 const SET_ABSOLUTE_VOLUME: u8 = 0x50;
 const VOLUME_CHANGED: u8 = 0x0d;
-pub const MAX_VOLUME: u8 = 127;
+pub(crate) const MAX_VOLUME: u8 = 127;
 
 const RESPONSE: u8 = 0x02;
 const NOT_IMPLEMENTED: u8 = 0x08;
@@ -30,7 +30,7 @@ const CHANGED: u8 = 0x0d;
 const INTERIM: u8 = 0x0f;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum MediaKey {
+pub(crate) enum MediaKey {
     Play,
     Pause,
     Stop,
@@ -39,13 +39,13 @@ pub enum MediaKey {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum AvrcpEvent {
+pub(crate) enum AvrcpEvent {
     Volume(u8, VolumeReply),
     MediaKey(MediaKey),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum VolumeReply {
+pub(crate) enum VolumeReply {
     Interim(u8),
     Changed(u8),
     Set(u8),
@@ -53,18 +53,18 @@ pub enum VolumeReply {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum VolumeCommand {
+pub(crate) enum VolumeCommand {
     Subscribe,
     Set(u8),
 }
 
-pub struct ControlChannel {
+pub(crate) struct ControlChannel {
     channel: Channel,
     received: Vec<u8>,
 }
 
 impl ControlChannel {
-    pub fn open(address: &CStr) -> io::Result<Self> {
+    pub(crate) fn open(address: &CStr) -> io::Result<Self> {
         let (channel, _) = Channel::open(address, AVCTP_PSM, Role::Avrcp, REQUEST_TIMEOUT)
             .map_err(|error| {
                 io::Error::new(error.kind(), format!("open AVRCP control channel: {error}"))
@@ -75,17 +75,17 @@ impl ControlChannel {
         })
     }
 
-    pub fn fd(&self) -> BorrowedFd<'_> {
+    pub(crate) fn fd(&self) -> BorrowedFd<'_> {
         self.channel.fd()
     }
 
-    pub fn send(&self, label: u8, request: VolumeCommand) -> io::Result<()> {
+    pub(crate) fn send(&self, label: u8, request: VolumeCommand) -> io::Result<()> {
         self.channel.send(&encode_volume_command(label, request))
     }
 
-    pub fn read(&mut self) -> io::Result<()> {
+    pub(crate) fn read(&mut self) -> io::Result<()> {
         let mut bytes = [0; 4096];
-        let size = self.channel.read_avrcp(&mut bytes)?;
+        let size = self.channel.read(&mut bytes, None)?;
         if size == 0 {
             return Err(io::Error::new(
                 io::ErrorKind::UnexpectedEof,
@@ -96,7 +96,7 @@ impl ControlChannel {
         Ok(())
     }
 
-    pub fn next_event(&mut self) -> io::Result<Option<AvrcpEvent>> {
+    pub(crate) fn next_event(&mut self) -> io::Result<Option<AvrcpEvent>> {
         while let Some(size) = packet_len(&self.received)? {
             let packet: Vec<_> = self.received.drain(..size).collect();
             if packet[0] & RESPONSE == 0 {

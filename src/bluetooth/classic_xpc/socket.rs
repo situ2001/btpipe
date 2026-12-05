@@ -62,11 +62,11 @@ fn poll(descriptors: &mut [pollfd], timeout: c_int) -> io::Result<c_int> {
     Ok(count)
 }
 
-pub(crate) const WAKE: u8 = 1;
-pub(crate) const SIGNAL: u8 = 2;
-pub(crate) const MEDIA: u8 = 4;
+pub(in crate::bluetooth) const WAKE: u8 = 1;
+pub(in crate::bluetooth) const SIGNAL: u8 = 2;
+pub(in crate::bluetooth) const MEDIA: u8 = 4;
 
-pub(crate) fn poll_live(
+pub(in crate::bluetooth) fn poll_live(
     wake: BorrowedFd<'_>,
     signal: BorrowedFd<'_>,
     writing: bool,
@@ -134,7 +134,7 @@ pub(super) fn wait_writable(fd: BorrowedFd<'_>, timeout: Duration) -> io::Result
     Err(io::Error::from_raw_os_error(code))
 }
 
-pub(super) fn read_ready(fd: BorrowedFd<'_>, bytes: &mut [u8]) -> io::Result<usize> {
+pub(in crate::bluetooth) fn read_ready(fd: BorrowedFd<'_>, bytes: &mut [u8]) -> io::Result<usize> {
     // SAFETY: The borrowed socket is live and the slice is writable for its length.
     let count = unsafe {
         libc::recv(

@@ -1,17 +1,9 @@
 use super::session::{self, Dictionary, DictionaryRef, Session};
-use crate::{bluetooth::public::connect_paired_device, stream_wake};
-use coreaudio_sys::{
-    AudioObjectGetPropertyData, AudioObjectGetPropertyDataSize, AudioObjectID,
-    AudioObjectPropertyAddress, CFRelease, CFStringGetCString, CFStringGetLength,
-    CFStringGetMaximumSizeForEncoding, CFStringRef, OSStatus, kAudioDevicePropertyDeviceUID,
-    kAudioHardwarePropertyDevices, kAudioObjectPropertyElementMain,
-    kAudioObjectPropertyScopeGlobal, kAudioObjectSystemObject, kCFStringEncodingUTF8,
-};
+use crate::{audio::has_device_uid_prefix, bluetooth::public::connect_paired_device, stream_wake};
 use std::{
     ffi::CStr,
     io,
     os::fd::OwnedFd,
-    ptr,
     sync::mpsc,
     thread,
     time::{Duration, Instant},
@@ -184,7 +176,7 @@ fn release_system_audio(
     deadline: Instant,
 ) -> io::Result<()> {
     let prefix = address.to_string_lossy().replace(':', "-");
-    let mut published = audio_device_exists(&prefix)?;
+    let mut published = has_device_uid_prefix(&prefix)?;
     if !peer.link_active && !published {
         stream_wake::check_stop()?;
         connect_paired_device(&prefix)?;
@@ -205,7 +197,7 @@ fn release_system_audio(
 }
 
 fn wait_for_audio_device(prefix: &str, published: bool, deadline: Instant) -> io::Result<()> {
-    while audio_device_exists(prefix)? != published {
+    while has_device_uid_prefix(prefix)? != published {
         stream_wake::check_stop()?;
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
@@ -221,94 +213,6 @@ fn wait_for_audio_device(prefix: &str, published: bool, deadline: Instant) -> io
         thread::sleep(remaining.min(Duration::from_millis(20)));
     }
     Ok(())
-}
-
-fn audio_device_exists(prefix: &str) -> io::Result<bool> {
-    let list_property = property(kAudioHardwarePropertyDevices);
-    let mut size = 0;
-    // SAFETY: The system object and property selector are SDK constants; size is writable.
-    let status = unsafe {
-        AudioObjectGetPropertyDataSize(
-            kAudioObjectSystemObject,
-            &list_property,
-            0,
-            ptr::null(),
-            &mut size,
-        )
-    };
-    check_audio_status("read Core Audio device list size", status)?;
-    let id_size = size_of::<AudioObjectID>() as u32;
-    let mut devices = vec![0; (size / id_size) as usize];
-    size = devices.len() as u32 * id_size;
-    // SAFETY: The array is writable for exactly size bytes, with no property qualifier.
-    let status = unsafe {
-        AudioObjectGetPropertyData(
-            kAudioObjectSystemObject,
-            &list_property,
-            0,
-            ptr::null(),
-            &mut size,
-            devices.as_mut_ptr().cast(),
-        )
-    };
-    check_audio_status("read Core Audio device list", status)?;
-    devices.truncate((size / id_size) as usize);
-    let uid_property = property(kAudioDevicePropertyDeviceUID);
-    Ok(devices.into_iter().any(|device| {
-        let mut uid: CFStringRef = ptr::null();
-        let mut size = size_of::<CFStringRef>() as u32;
-        // SAFETY: The device UID property's output type is CFStringRef, and uid is writable.
-        let status = unsafe {
-            AudioObjectGetPropertyData(
-                device,
-                &uid_property,
-                0,
-                ptr::null(),
-                &mut size,
-                (&raw mut uid).cast(),
-            )
-        };
-        if status != 0 || uid.is_null() {
-            return false;
-        }
-        // SAFETY: On success Core Audio gives us a retained CFStringRef.
-        unsafe {
-            let capacity =
-                CFStringGetMaximumSizeForEncoding(CFStringGetLength(uid), kCFStringEncodingUTF8);
-            let mut bytes = vec![0; capacity as usize + 1];
-            let converted = CFStringGetCString(
-                uid,
-                bytes.as_mut_ptr(),
-                bytes.len() as _,
-                kCFStringEncodingUTF8,
-            );
-            CFRelease(uid.cast());
-            converted != 0
-                && CStr::from_ptr(bytes.as_ptr().cast())
-                    .to_string_lossy()
-                    .get(..prefix.len())
-                    .is_some_and(|candidate| candidate.eq_ignore_ascii_case(prefix))
-        }
-    }))
-}
-
-fn property(selector: u32) -> AudioObjectPropertyAddress {
-    AudioObjectPropertyAddress {
-        mSelector: selector,
-        mScope: kAudioObjectPropertyScopeGlobal,
-        mElement: kAudioObjectPropertyElementMain,
-    }
-}
-
-fn check_audio_status(operation: &str, status: OSStatus) -> io::Result<()> {
-    if status == 0 {
-        Ok(())
-    } else {
-        Err(io::Error::other(format!(
-            "{operation}: OSStatus {:#010x}",
-            status as u32
-        )))
-    }
 }
 
 #[cfg(test)]
