@@ -15,6 +15,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     );
 
     build_ldac()?;
+    build_hal()?;
 
     println!("cargo:rerun-if-changed=Info.plist");
     let manifest =
@@ -32,6 +33,15 @@ fn main() -> Result<(), Box<dyn Error>> {
     ] {
         println!("cargo:rustc-link-arg-bin={}={arg}", env!("CARGO_PKG_NAME"));
     }
+    Ok(())
+}
+
+fn build_hal() -> Result<(), Box<dyn Error>> {
+    println!("cargo:rerun-if-changed=driver");
+    println!("cargo:rerun-if-changed=scripts/build-hal.sh");
+    println!("cargo:rerun-if-changed=src/hal_protocol.rs");
+    let status = Command::new("bash").arg("scripts/build-hal.sh").status()?;
+    assert!(status.success(), "build the Core Audio HAL driver");
     Ok(())
 }
 

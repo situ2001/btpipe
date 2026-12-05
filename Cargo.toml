@@ -1,8 +1,25 @@
 [package]
 name = "btpipe"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 publish = false
+description = "Stream macOS system audio to Bluetooth headsets over custom codecs"
+repository = "https://github.com/situ2001/btpipe"
+include = [
+    "/build.rs",
+    "/DEVELOPMENT.md",
+    "/driver",
+    "/Info.plist",
+    "/README.md",
+    "/scripts/build-hal.sh",
+    "/src",
+    "/vendor/libldac-fixed-presets.patch",
+    "/vendor/libldac/abr",
+    "/vendor/libldac/inc",
+    "/vendor/libldac/LICENSE",
+    "/vendor/libldac/NOTICE",
+    "/vendor/libldac/src",
+]
 
 [dependencies]
 block2 = "0.6"
@@ -10,7 +27,6 @@ clap = { version = "4.5", features = ["derive", "string"] }
 coreaudio-sys = { version = "0.2.18", default-features = false, features = ["audio_toolbox", "core_audio"] }
 crossterm = "0.29"
 dispatch2 = "0.3"
-hal-protocol = { path = "hal-protocol" }
 libc = "0.2"
 objc2 = "0.6"
 objc2-core-audio = { version = "0.3.2", default-features = false, features = ["AudioHardware", "objc2", "objc2-foundation"] }
@@ -20,6 +36,7 @@ ratatui = { version = "0.30.2", default-features = false, features = ["crossterm
 rtrb = "0.3.2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+tempfile = "3"
 tracing = { version = "0.1", default-features = false, features = ["std"] }
 tracing-appender = "0.2"
 tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "env-filter"] }

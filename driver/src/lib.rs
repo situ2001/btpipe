@@ -1,3 +1,4 @@
+mod hal_protocol;
 mod pcm;
 mod properties;
 
@@ -14,7 +15,7 @@ use coreaudio_sys::{
     kAudioObjectPropertyScopeGlobal, kAudioPlugInPropertyDeviceList,
     kAudioServerPlugInIOOperationWriteMix, pid_t,
 };
-use hal_protocol::{DEFAULT_LATENCY_TENTHS_MS, SAMPLE_RATE, SUPPORTED_SAMPLE_RATES};
+use hal_protocol::{SAMPLE_RATE, SUPPORTED_SAMPLE_RATES};
 use mach2::mach_time::{mach_absolute_time, mach_timebase_info};
 use pcm::{PcmRing, RING_FRAMES};
 use std::{
@@ -32,6 +33,7 @@ const DEVICE: AudioObjectID = 2;
 const STREAM: AudioObjectID = 4;
 const VOLUME: AudioObjectID = 5;
 const MUTE: AudioObjectID = 6;
+const DEFAULT_LATENCY_TENTHS_MS: i32 = 2_500;
 
 const BAD_OBJECT: OSStatus = kAudioHardwareBadObjectError as OSStatus;
 const ILLEGAL_OPERATION: OSStatus = kAudioHardwareIllegalOperationError as OSStatus;

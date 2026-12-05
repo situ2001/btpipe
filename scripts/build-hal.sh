@@ -2,27 +2,30 @@
 set -euo pipefail
 
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-output="$root/target/hal"
-bundle_name=BTPipeOutput.driver
-bundle="$output/$bundle_name"
-mkdir -p "$output"
-build="$(mktemp -d "$output/.build.XXXXXXXX")"
+build="$(mktemp -d "$OUT_DIR/hal.XXXXXXXX")"
 trap 'rm -rf "$build"' EXIT
 
-contents="$build/$bundle_name/Contents"
-mkdir -p "$contents/MacOS"
-cp "$root/driver/Info.plist" "$contents/Info.plist"
+project="$build/driver"
+bundle="$build/BTPipeOutput.driver"
+mkdir -p "$project" "$bundle/Contents/MacOS"
+cp "$root/driver/manifest.toml" "$project/Cargo.toml"
+cp "$root/driver/Cargo.lock" "$project/Cargo.lock"
+cp -R "$root/driver/src" "$project/"
+cp "$root/src/hal_protocol.rs" "$project/src/hal_protocol.rs"
+cp "$root/driver/Info.plist" "$bundle/Contents/Info.plist"
 
-target="$(rustc -vV | sed -n 's/^host: //p')"
-cargo_target="$output/cargo"
-MACOSX_DEPLOYMENT_TARGET=14.2 cargo build --locked --release --lib \
-  --manifest-path "$root/driver/Cargo.toml" --target "$target" --target-dir "$cargo_target"
+cargo_target="$OUT_DIR/hal-target"
+# Keep the nested Cargo invocation independent of the outer build's file locks.
+MACOSX_DEPLOYMENT_TARGET=14.2 CARGO_BUILD_BUILD_DIR="$OUT_DIR/hal-build" \
+  "$CARGO" build --locked --release --lib --manifest-path "$project/Cargo.toml" \
+  --target "$TARGET" --target-dir "$cargo_target"
 
-xcrun clang -bundle -mmacosx-version-min=14.2 -framework CoreFoundation \
+xcrun clang -target "$TARGET" -bundle -mmacosx-version-min=14.2 -framework CoreFoundation \
   -Wl,-dead_strip -Wl,-u,_BTPipeOutput_Create -Wl,-exported_symbol,_BTPipeOutput_Create \
-  "$cargo_target/$target/release/libbtpipe_hal.a" -o "$contents/MacOS/BTPipeOutput"
-codesign --force --sign - "$build/$bundle_name"
+  "$cargo_target/$TARGET/release/libbtpipe_hal.a" -o "$bundle/Contents/MacOS/BTPipeOutput"
+codesign --force --sign - "$bundle"
+codesign --display --verbose=3 "$bundle" 2>&1 |
+  sed -n 's/^CDHash=//p' | grep -Ex '[0-9a-fA-F]{40}' > "$build/BTPipeOutput.cdhash"
+/usr/bin/ditto -c -k --keepParent "$bundle" "$build/BTPipeOutput.driver.zip"
 
-rm -rf "$bundle"
-mv "$build/$bundle_name" "$bundle"
-printf '%s\n' "$bundle"
+mv "$build/BTPipeOutput.cdhash" "$build/BTPipeOutput.driver.zip" "$OUT_DIR/"

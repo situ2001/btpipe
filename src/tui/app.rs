@@ -911,18 +911,11 @@ impl App {
         let status = hal::status()?;
         self.hal_status = Some(status);
         let choices = match status {
-            HalStatus::NotInstalled { loaded: false } => {
-                hal::require_bundled_driver()?;
-                vec![HalChoice::Run(HalAction::Install)]
-            }
-            HalStatus::NotInstalled { loaded: true } => {
-                let mut choices = Vec::new();
-                if hal::has_bundled_driver()? {
-                    choices.push(HalChoice::Run(HalAction::Install));
-                }
-                choices.push(HalChoice::Run(HalAction::Uninstall));
-                choices
-            }
+            HalStatus::NotInstalled { loaded: false } => vec![HalChoice::Run(HalAction::Install)],
+            HalStatus::NotInstalled { loaded: true } => vec![
+                HalChoice::Run(HalAction::Install),
+                HalChoice::Run(HalAction::Uninstall),
+            ],
             HalStatus::UpdateAvailable { .. } => vec![
                 HalChoice::Run(HalAction::Update),
                 HalChoice::Run(HalAction::Uninstall),
@@ -942,15 +935,12 @@ impl App {
         let choices = match status {
             HalStatus::Ready => return Ok(true),
             HalStatus::NotInstalled { loaded: false } => {
-                hal::require_bundled_driver()?;
                 vec![HalChoice::Run(HalAction::Install), HalChoice::UseProcessTap]
             }
-            HalStatus::NotInstalled { loaded: true } => {
-                if !hal::has_bundled_driver()? {
-                    return Ok(true);
-                }
-                vec![HalChoice::Run(HalAction::Install), HalChoice::ContinueStream]
-            }
+            HalStatus::NotInstalled { loaded: true } => vec![
+                HalChoice::Run(HalAction::Install),
+                HalChoice::ContinueStream,
+            ],
             HalStatus::UpdateAvailable { loaded: true } => {
                 vec![HalChoice::Run(HalAction::Update), HalChoice::ContinueStream]
             }

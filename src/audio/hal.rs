@@ -1,4 +1,9 @@
 use super::core_audio::{check, global_property, read_property, status_error};
+use crate::hal_protocol::{
+    CHANNELS, ChunkHeader, DEVICE_UID, DRIVER_BUNDLE_ID, FRAME_BYTES, HARDWARE_VOLUME_PROPERTY,
+    HardwareVolumeUpdate, MAX_CHUNK_FRAMES, OUTPUT_LATENCY_TENTHS_MS, PCM_CHUNK, READER_LEASE,
+    RELEASE_HARDWARE_VOLUME, SAMPLE_RATE, SUPPORTED_SAMPLE_RATES, VOLUME_CHANGED,
+};
 use block2::RcBlock;
 use coreaudio_sys::{
     AudioObjectAddPropertyListenerBlock, AudioObjectGetPropertyData,
@@ -18,12 +23,6 @@ use dispatch2::{
     _dispatch_source_type_timer, DispatchObject, DispatchQueue, DispatchRetained, DispatchSource,
     DispatchTime,
 };
-use hal_protocol::{
-    CHANNELS, ChunkHeader, DEVICE_UID, DRIVER_BUNDLE_ID, FRAME_BYTES, HARDWARE_VOLUME_PROPERTY,
-    HardwareVolumeUpdate, MAX_CHUNK_FRAMES, OUTPUT_LATENCY_TENTHS_MS, PCM_CHUNK,
-    READER_HEARTBEAT_NS, READER_LEASE, RELEASE_HARDWARE_VOLUME, SAMPLE_RATE,
-    SUPPORTED_SAMPLE_RATES, VOLUME_CHANGED,
-};
 use objc2_core_audio::AudioObjectPropertyAddress;
 use std::{
     ffi::{CStr, c_void},
@@ -37,6 +36,7 @@ const BAD_SIZE: OSStatus = kAudioHardwareBadPropertySizeError as OSStatus;
 const UNKNOWN_PROPERTY: OSStatus = kAudioHardwareUnknownPropertyError as OSStatus;
 const UNSPECIFIED: OSStatus = kAudioHardwareUnspecifiedError as OSStatus;
 const FETCH_INTERVAL: Duration = Duration::from_millis(10);
+const READER_HEARTBEAT_NS: u64 = 2_000_000_000;
 
 struct CfOwned<T>(NonNull<T>);
 

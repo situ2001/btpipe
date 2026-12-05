@@ -1,7 +1,7 @@
 use crate::audio::capture::Input;
-use hal_protocol::DRIVER_BUNDLE_ID;
+use crate::hal_protocol::DRIVER_BUNDLE_ID;
 use std::{
-    env, fs, io,
+    fs, io,
     path::{Path, PathBuf},
     process::Command,
     thread,
@@ -10,6 +10,8 @@ use std::{
 
 const HAL_DIRECTORY: &str = "/Library/Audio/Plug-Ins/HAL";
 const BUNDLE_NAME: &str = "BTPipeOutput.driver";
+const DRIVER_ARCHIVE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/BTPipeOutput.driver.zip"));
+const DRIVER_CDHASH: &str = include_str!(concat!(env!("OUT_DIR"), "/BTPipeOutput.cdhash"));
 const RELOAD_COMMAND: &str = r#"
 set -eu
 /usr/bin/killall coreaudiod || true
@@ -144,10 +146,9 @@ pub(super) fn status() -> io::Result<HalStatus> {
         return Ok(HalStatus::NotInstalled { loaded });
     }
 
-    if let Some(source) = bundled_driver()?
-        && !signature_check(&driver_path(), &bundle_requirement(&source)?)?
-            .status
-            .success()
+    if !signature_check(&driver_path(), &bundled_driver_requirement())?
+        .status
+        .success()
     {
         return Ok(HalStatus::UpdateAvailable { loaded });
     }
@@ -158,36 +159,22 @@ pub(super) fn status() -> io::Result<HalStatus> {
     })
 }
 
-pub(super) fn has_bundled_driver() -> io::Result<bool> {
-    Ok(bundled_driver()?.is_some())
-}
-
-pub(super) fn require_bundled_driver() -> io::Result<PathBuf> {
-    bundled_driver()?.ok_or_else(|| {
-        io::Error::new(
-            io::ErrorKind::NotFound,
-            format!(
-                "{BUNDLE_NAME} is missing. Keep it next to btpipe, or run bash scripts/build-hal.sh from the checkout."
-            ),
-        )
-    })
-}
-
-fn bundled_driver() -> io::Result<Option<PathBuf>> {
-    let executable = env::current_exe()?.canonicalize()?;
-    let sibling = executable.with_file_name(BUNDLE_NAME);
-    if sibling.try_exists()? {
-        return Ok(Some(sibling));
+fn unpack_driver() -> io::Result<tempfile::TempDir> {
+    let stage = tempfile::tempdir()?;
+    let archive = stage.path().join("BTPipeOutput.driver.zip");
+    fs::write(&archive, DRIVER_ARCHIVE)?;
+    let output = Command::new("/usr/bin/ditto")
+        .args(["-x", "-k"])
+        .arg(archive)
+        .arg(stage.path())
+        .output()?;
+    if !output.status.success() {
+        return Err(io::Error::other(format!(
+            "Could not unpack {BUNDLE_NAME} ({})",
+            String::from_utf8_lossy(&output.stderr).trim()
+        )));
     }
-
-    let built = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("target/hal")
-        .join(BUNDLE_NAME);
-    if built.try_exists()? {
-        return Ok(Some(built));
-    }
-
-    Ok(None)
+    Ok(stage)
 }
 
 fn signature_check(bundle: &Path, requirement: &str) -> io::Result<std::process::Output> {
@@ -212,26 +199,6 @@ fn verify(bundle: &Path, requirement: &str) -> io::Result<()> {
     Ok(())
 }
 
-fn code_directory_hash(bundle: &Path) -> io::Result<String> {
-    let output = Command::new("/usr/bin/codesign")
-        .args(["--display", "--verbose=3"])
-        .arg(bundle)
-        .output()?;
-    if output.status.success()
-        && let Some(hash) = String::from_utf8_lossy(&output.stderr)
-            .lines()
-            .find_map(|line| line.strip_prefix("CDHash="))
-        && hash.len() == 40
-        && hash.bytes().all(|byte| byte.is_ascii_hexdigit())
-    {
-        return Ok(hash.to_owned());
-    }
-    Err(io::Error::new(
-        io::ErrorKind::InvalidData,
-        format!("Could not read the code signature of {}", bundle.display()),
-    ))
-}
-
 fn driver_requirement() -> String {
     let bundle_id = DRIVER_BUNDLE_ID.to_string_lossy();
     format!(
@@ -239,21 +206,23 @@ fn driver_requirement() -> String {
     )
 }
 
-fn bundle_requirement(bundle: &Path) -> io::Result<String> {
+fn bundled_driver_requirement() -> String {
     let identity = driver_requirement();
-    let hash = code_directory_hash(bundle)?;
-    Ok(format!("{identity} and cdhash H\"{hash}\""))
+    let hash = DRIVER_CDHASH.trim_end();
+    format!("{identity} and cdhash H\"{hash}\"")
 }
 
 pub(super) fn apply(action: HalAction) -> io::Result<()> {
     let destination = driver_path();
     let mut command = Command::new("/usr/bin/osascript");
     command.args(["-e", AUTHORIZE, "--"]);
+    let stage;
     match action {
         HalAction::Install | HalAction::Update => {
-            let source = require_bundled_driver()?;
+            stage = unpack_driver()?;
+            let source = stage.path().join(BUNDLE_NAME);
             // Both verification steps require the same signed build across the authorization dialog.
-            let requirement = bundle_requirement(&source)?;
+            let requirement = bundled_driver_requirement();
             verify(&source, &requirement)?;
             command
                 .arg(INSTALL_COMMAND)

@@ -13,6 +13,7 @@ btpipe
 ```
 
 The Homebrew bottle includes `btpipe` and the **btpipe Output** Core Audio HAL driver.
+The [source build](DEVELOPMENT.md#build-from-source) also includes the driver in the `btpipe` executable.
 
 ## Usage
 
