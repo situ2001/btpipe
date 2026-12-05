@@ -1,6 +1,6 @@
 use crate::{
     audio::{
-        dsp::{CrossfeedMode, EqPreset},
+        dsp::CrossfeedMode,
         encoder::ldac::{BitDepth, Bitrate, BitrateMode, ChannelMode},
         pcm::SampleRate,
     },
@@ -13,17 +13,15 @@ pub(super) enum Slider {
     Depth,
     Bitrate,
     Channel,
-    Eq,
     Crossfeed,
 }
 
 impl Slider {
-    pub(super) const OPTIONS: [Self; 6] = [
+    pub(super) const OPTIONS: [Self; 5] = [
         Self::Rate,
         Self::Depth,
         Self::Bitrate,
         Self::Channel,
-        Self::Eq,
         Self::Crossfeed,
     ];
 
@@ -33,7 +31,6 @@ impl Slider {
             Self::Depth => "Bit depth",
             Self::Bitrate => "Bitrate",
             Self::Channel => "Channel",
-            Self::Eq => "EQ",
             Self::Crossfeed => "Crossfeed",
         }
     }
@@ -109,7 +106,6 @@ impl SettingsEditor {
                 self.draft.bitrate = mode;
             }
             Slider::Channel => self.draft.channel_mode = self.channel_modes[index],
-            Slider::Eq => self.draft.eq = EqPreset::OPTIONS[index],
             Slider::Crossfeed => self.draft.crossfeed = CrossfeedMode::OPTIONS[index],
         }
     }
@@ -132,10 +128,6 @@ impl SettingsEditor {
                 position(self.channel_modes.iter().copied(), &self.draft.channel_mode),
                 self.channel_modes.len(),
             ),
-            Slider::Eq => (
-                position(EqPreset::OPTIONS.into_iter(), &self.draft.eq),
-                EqPreset::OPTIONS.len(),
-            ),
             Slider::Crossfeed => (
                 position(CrossfeedMode::OPTIONS.into_iter(), &self.draft.crossfeed),
                 CrossfeedMode::OPTIONS.len(),
@@ -149,7 +141,6 @@ impl SettingsEditor {
             Slider::Depth => self.draft.bit_depth.label().to_owned(),
             Slider::Bitrate => self.draft.bitrate.label(self.draft.sample_rate),
             Slider::Channel => self.draft.channel_mode.label().to_owned(),
-            Slider::Eq => self.draft.eq.label().to_owned(),
             Slider::Crossfeed => self.draft.crossfeed.label().to_owned(),
         }
     }
@@ -168,10 +159,6 @@ impl SettingsEditor {
                 .channel_modes
                 .iter()
                 .map(|mode| mode.label().to_owned())
-                .collect(),
-            Slider::Eq => EqPreset::OPTIONS
-                .iter()
-                .map(|preset| preset.label().to_owned())
                 .collect(),
             Slider::Crossfeed => CrossfeedMode::OPTIONS
                 .iter()
@@ -209,9 +196,6 @@ mod tests {
         editor.focus(1);
         editor.adjust(1);
         assert_eq!(editor.draft.channel_mode, ChannelMode::DualChannel);
-        editor.focus(1);
-        editor.adjust(1);
-        assert_eq!(editor.draft.eq, EqPreset::Wh1000xm5);
         editor.focus(1);
         editor.adjust(1);
         assert_eq!(editor.draft.crossfeed, CrossfeedMode::Bs2b);

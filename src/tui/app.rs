@@ -126,17 +126,18 @@ impl MeterState {
 
     pub(super) fn record(&mut self, reading: LevelReading, now: Instant) {
         let elapsed = now.saturating_duration_since(self.updated_at).as_secs_f32();
-        let falloff = SPECTRUM_DECAY_DB_PER_SEC * elapsed;
+        let level_falloff = LEVEL_DECAY_DB_PER_SEC * elapsed;
+        let spectrum_falloff = SPECTRUM_DECAY_DB_PER_SEC * elapsed;
         self.has_reading = true;
-        self.left_peak_db = reading.left_peak_db;
-        self.right_peak_db = reading.right_peak_db;
-        self.left_rms_db = reading.left_rms_db;
-        self.right_rms_db = reading.right_rms_db;
+        self.left_peak_db = smooth_falloff(self.left_peak_db, reading.left_peak_db, level_falloff);
+        self.right_peak_db =
+            smooth_falloff(self.right_peak_db, reading.right_peak_db, level_falloff);
+        self.left_rms_db = smooth_falloff(self.left_rms_db, reading.left_rms_db, level_falloff);
+        self.right_rms_db = smooth_falloff(self.right_rms_db, reading.right_rms_db, level_falloff);
         self.clip_count += u64::from(reading.clipped);
         self.ultrasonic_db = reading.ultrasonic_db;
         for (current, &next) in self.spectrum_db.iter_mut().zip(reading.spectrum_db.iter()) {
-            let next_db = f32::from(next);
-            *current = next_db.max((*current - falloff).max(FLOOR_DB));
+            *current = smooth_falloff(*current, f32::from(next), spectrum_falloff);
         }
         if reading.left_peak_db >= self.left_hold_db {
             self.left_hold_db = reading.left_peak_db;
@@ -191,6 +192,10 @@ impl MeterState {
                 .max(FLOOR_DB);
         }
     }
+}
+
+fn smooth_falloff(current_db: f32, next_db: f32, falloff_db: f32) -> f32 {
+    next_db.max((current_db - falloff_db).max(FLOOR_DB))
 }
 
 struct Settings {
@@ -610,7 +615,6 @@ impl App {
                         Slider::Depth => self.settings.stream.bit_depth = draft.bit_depth,
                         Slider::Bitrate => self.settings.stream.bitrate = draft.bitrate,
                         Slider::Channel => self.settings.stream.channel_mode = draft.channel_mode,
-                        Slider::Eq => self.settings.stream.eq = draft.eq,
                         Slider::Crossfeed => self.settings.stream.crossfeed = draft.crossfeed,
                     }
                     self.save_selected_device_field(focus, draft);
@@ -743,7 +747,6 @@ impl App {
             Slider::Depth => profile.bit_depth = draft.bit_depth,
             Slider::Bitrate => profile.bitrate = draft.bitrate,
             Slider::Channel => profile.channel_mode = draft.channel_mode,
-            Slider::Eq => profile.eq = draft.eq,
             Slider::Crossfeed => profile.crossfeed = draft.crossfeed,
         }
         self.preferences.save_device_profiles(&self.device_profiles);
@@ -1209,5 +1212,36 @@ impl Active {
         self.options.stream = config;
         self.target_kbps = Some(target_kbps);
         self.applying_settings = false;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn meter_state_attacks_immediately_and_decays_smoothly_on_active_readings() {
+        let start = Instant::now();
+        let mut meter = MeterState::new(start);
+        meter.record(
+            LevelReading {
+                left_peak_db: -4.0,
+                right_peak_db: -6.0,
+                left_rms_db: -10.0,
+                right_rms_db: -12.0,
+                ..LevelReading::default()
+            },
+            start,
+        );
+        assert_eq!(meter.left_peak_db, -4.0);
+        assert_eq!(meter.left_rms_db, -10.0);
+
+        let after_100ms = start + Duration::from_millis(100);
+        meter.record(LevelReading::default(), after_100ms);
+        assert!((meter.left_peak_db - (-8.5)).abs() < 0.01);
+        assert!((meter.right_peak_db - (-10.5)).abs() < 0.01);
+        assert!((meter.left_rms_db - (-14.5)).abs() < 0.01);
+        assert!((meter.right_rms_db - (-16.5)).abs() < 0.01);
+        assert_eq!(meter.left_hold_db, -4.0);
     }
 }

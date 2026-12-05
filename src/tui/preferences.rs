@@ -89,7 +89,7 @@ fn encode_profiles(profiles: &HashMap<String, StreamConfig>) -> Option<String> {
 mod tests {
     use super::*;
     use crate::audio::{
-        dsp::{CrossfeedMode, EqPreset},
+        dsp::CrossfeedMode,
         encoder::ldac::{BitDepth, Bitrate, BitrateMode, ChannelMode},
         pcm::SampleRate,
     };
@@ -102,7 +102,6 @@ mod tests {
             bit_depth: BitDepth::Float32,
             bitrate: BitrateMode::Fixed(Bitrate::from_kbps(990).unwrap_or(Bitrate::DEFAULT)),
             channel_mode: ChannelMode::DualChannel,
-            eq: EqPreset::Wh1000xm5,
             crossfeed: CrossfeedMode::Bs2b,
         };
         let compact = StreamConfig {

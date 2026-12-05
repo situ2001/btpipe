@@ -7,7 +7,7 @@ mod volume;
 use crate::{
     audio::{
         capture::{CaptureOptions, Input, SystemAudio},
-        dsp::{CrossfeedMode, DspProcessor, EqPreset, PeqSpec},
+        dsp::{CrossfeedMode, DspProcessor},
         encoder::ldac::{BitDepth, Bitrate, BitrateMode, ChannelMode, Packet, StreamEncoder},
         pcm::{FRAMES_PER_BLOCK, PcmBlock, SAMPLE_RATE, SAMPLES_PER_BLOCK, SampleRate},
     },
@@ -41,17 +41,14 @@ pub struct StreamConfig {
     #[serde(default)]
     pub channel_mode: ChannelMode,
     #[serde(default)]
-    pub eq: EqPreset,
-    #[serde(default)]
     pub crossfeed: CrossfeedMode,
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Copy, Debug, Default)]
 pub struct StreamOptions {
     pub config: StreamConfig,
     pub follow_rate: bool,
     pub auto_output: bool,
-    pub custom_eq: Option<PeqSpec>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
@@ -118,7 +115,7 @@ pub fn play_test_tone(
         bitrate: BitrateMode::Fixed(Bitrate::DEFAULT),
         ..StreamConfig::default()
     };
-    let ((), sent) = link.with_output(config, false, None, report, |output, _| {
+    let ((), sent) = link.with_output(config, false, report, |output, _| {
         let phase_per_frame = TAU * TONE_HZ / f64::from(SAMPLE_RATE);
         let start = Instant::now();
         let mut block = [0.0; SAMPLES_PER_BLOCK];
@@ -189,7 +186,6 @@ fn stream(
     }
     let follow_rate = options.follow_rate;
     let auto_output = options.auto_output;
-    let custom_eq = options.custom_eq;
     let mut capture: Option<SystemAudio> = None;
     let mut _volume = None;
     let mut volume_rx: Option<Receiver<VolumeState>> = None;
@@ -197,12 +193,8 @@ fn stream(
     let mut sent = Duration::ZERO;
     let mut matched_initial_rate = false;
     loop {
-        let (next, duration) = link.with_output(
-            config,
-            follow_rate,
-            custom_eq.clone(),
-            report,
-            |output, device| {
+        let (next, duration) =
+            link.with_output(config, follow_rate, report, |output, device| {
                 stream_wake::check_stop()?;
                 let starting_capture = capture.is_none();
                 let capture = match capture.as_mut() {
@@ -365,7 +357,6 @@ struct LdacOutput<'session> {
     trends: Option<StreamTrends>,
     meter: LevelMeter,
     dsp: DspProcessor,
-    custom_eq: Option<PeqSpec>,
     last_delay_tenths_ms: Option<u16>,
 }
 
@@ -427,7 +418,6 @@ impl PlaybackLink {
         &mut self,
         config: StreamConfig,
         follow_rate: bool,
-        custom_eq: Option<PeqSpec>,
         report: &mut dyn FnMut(Event),
         play: impl FnOnce(&mut LdacOutput<'_>, &Device) -> io::Result<T>,
     ) -> io::Result<(T, Duration)> {
@@ -476,8 +466,7 @@ impl PlaybackLink {
                     endpoint: sink.number(),
                     media_mtu: media.outgoing_mtu,
                 });
-                let eq_spec = custom_eq.clone().or_else(|| config.eq.spec());
-                let dsp = DspProcessor::new(rate, eq_spec.as_ref(), config.crossfeed);
+                let dsp = DspProcessor::new(rate, config.crossfeed);
                 let mut output = LdacOutput {
                     session,
                     media,
@@ -491,7 +480,6 @@ impl PlaybackLink {
                     trends: None,
                     meter: LevelMeter::new(),
                     dsp,
-                    custom_eq,
                     last_delay_tenths_ms: None,
                 };
                 output.flush_delay_report(None);
@@ -530,10 +518,7 @@ impl LdacOutput<'_> {
 
     pub(super) fn process_pcm(&mut self, block: &mut PcmBlock) {
         self.dsp.process(block);
-        if let Some(reading) =
-            self.meter
-                .observe(block, self.config.sample_rate.hz(), Instant::now())
-        {
+        if let Some(reading) = self.meter.observe(block, self.config.sample_rate.hz()) {
             (self.report)(Event::AudioLevel(reading));
         }
     }
@@ -598,12 +583,8 @@ impl LdacOutput<'_> {
 
     fn set_encoder_settings(&mut self, next: StreamConfig) -> io::Result<()> {
         self.encoder.set_quality(next.bit_depth, next.bitrate)?;
-        if next.eq != self.config.eq || next.crossfeed != self.config.crossfeed {
-            if next.eq != self.config.eq {
-                self.custom_eq = None;
-            }
-            let eq_spec = self.custom_eq.clone().or_else(|| next.eq.spec());
-            self.dsp = DspProcessor::new(self.config.sample_rate, eq_spec.as_ref(), next.crossfeed);
+        if next.crossfeed != self.config.crossfeed {
+            self.dsp = DspProcessor::new(self.config.sample_rate, next.crossfeed);
         }
         self.config = next;
         Ok(())
