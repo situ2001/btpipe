@@ -6,9 +6,10 @@ Stream macOS system audio to paired Bluetooth headsets (currently over LDAC) usi
 
 Requires an Apple Silicon Mac (macOS 15 or later for the Homebrew bottle) and a paired LDAC-capable headset. Enable LDAC in your headset's companion app if needed.
 
+Configure Git access to [situ2001/homebrew-tap](https://github.com/situ2001/homebrew-tap), then install:
+
 ```sh
-brew tap situ2001/btpipe https://github.com/situ2001/btpipe.git
-brew install situ2001/btpipe/btpipe
+brew install situ2001/tap/btpipe
 btpipe
 ```
 
