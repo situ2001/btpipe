@@ -150,16 +150,9 @@ impl Session {
             open: false,
         });
 
-        if let Err(error) =
-            stream_wake::check_stop().and_then(|()| state.request(signaling, OPEN, &[sink.seid]))
-        {
-            return after_teardown(Err(error), state.finish_endpoint(signaling));
+        if let Err(error) = state.open(signaling) {
+            return state.finish(signaling, Err(error));
         }
-        state.endpoint = Some(Endpoint {
-            seid: sink.seid,
-            config,
-            open: true,
-        });
 
         let media = match &mut self.channel {
             Connection::Public(signal) => {
@@ -176,19 +169,11 @@ impl Session {
         match media {
             Ok(mut media) => {
                 let result = stream(&mut media);
-                if result.as_ref().is_err_and(transport_failed) {
-                    state.endpoint = None;
-                    state.pending_reply = None;
-                    state.pending_delay_tenths_ms = None;
-                    return result;
-                }
                 // CLOSE starts transport release. Keep the media socket alive
                 // until the peer has replied to this request.
-                after_teardown(result, media.finish_endpoint())
+                media.finish(result)
             }
-            Err(error) => {
-                after_teardown(Err(error), state.finish_endpoint(self.channel.signaling()))
-            }
+            Err(error) => state.finish(self.channel.signaling(), Err(error)),
         }
     }
 }
@@ -210,31 +195,72 @@ fn channel_error(kind: &str, error: &io::Error) -> io::Error {
     io::Error::new(error.kind(), format!("open AVDTP {kind} channel: {error}"))
 }
 
-fn transport_failed(error: &io::Error) -> bool {
-    use io::ErrorKind;
-    matches!(
-        error.kind(),
-        ErrorKind::BrokenPipe
-            | ErrorKind::ConnectionAborted
-            | ErrorKind::ConnectionReset
-            | ErrorKind::NotConnected
-            | ErrorKind::UnexpectedEof
-            | ErrorKind::WriteZero
-            | ErrorKind::TimedOut
-            | ErrorKind::WouldBlock
-    )
-}
-
-fn after_teardown<T>(result: io::Result<T>, teardown: io::Result<()>) -> io::Result<T> {
-    if result.is_err()
-        && let Err(error) = &teardown
-    {
-        tracing::warn!(%error, "AVDTP teardown also failed");
-    }
-    result.and_then(|value| teardown.map(|()| value))
-}
-
 impl State {
+    // Media and signaling use separate channels. Only a terminal error on
+    // signaling itself prevents us from releasing the remote endpoint.
+    fn signaling_io<T>(&mut self, result: io::Result<T>) -> io::Result<T> {
+        use io::ErrorKind;
+        result.inspect_err(|error| {
+            if matches!(
+                error.kind(),
+                ErrorKind::BrokenPipe
+                    | ErrorKind::ConnectionAborted
+                    | ErrorKind::ConnectionReset
+                    | ErrorKind::NotConnected
+                    | ErrorKind::UnexpectedEof
+                    | ErrorKind::WriteZero
+            ) {
+                self.endpoint = None;
+                self.pending_reply = None;
+                self.pending_delay_tenths_ms = None;
+            }
+        })
+    }
+
+    pub(super) fn finish<T>(
+        &mut self,
+        channel: &mut dyn Signaling,
+        result: io::Result<T>,
+    ) -> io::Result<T> {
+        let teardown = self.finish_endpoint(channel);
+        if result.is_err()
+            && let Err(error) = &teardown
+        {
+            tracing::warn!(%error, "AVDTP teardown also failed");
+        }
+        result.and_then(|value| teardown.map(|()| value))
+    }
+
+    fn open(&mut self, channel: &mut dyn Signaling) -> io::Result<()> {
+        let Some(endpoint) = self.endpoint else {
+            panic!("AVDTP OPEN requires a configured endpoint");
+        };
+        stream_wake::check_stop()?;
+        self.pending_delay_tenths_ms = None;
+        // AVDTP 1.3 §8.19.1 places the initial report before OPEN. Keep
+        // servicing peer commands until it arrives or the request window ends.
+        if endpoint.config.delay_reporting {
+            let deadline = Instant::now() + REQUEST_TIMEOUT;
+            while self.pending_delay_tenths_ms.is_none() {
+                let Some((header, signal, length)) = self.receive_until(channel, deadline)? else {
+                    break;
+                };
+                if header & 3 == 0 {
+                    self.answer(header, signal, length, |reply| {
+                        channel.send(reply).map(|()| true)
+                    })?;
+                }
+                stream_wake::check_stop()?;
+            }
+        }
+        self.request(channel, OPEN, &[endpoint.seid])?;
+        self.endpoint = Some(Endpoint {
+            open: true,
+            ..endpoint
+        });
+        Ok(())
+    }
+
     pub(super) fn take_delay_report(&mut self) -> Option<u16> {
         self.pending_delay_tenths_ms.take()
     }
@@ -251,7 +277,7 @@ impl State {
         Ok(())
     }
 
-    pub(super) fn finish_endpoint(&mut self, channel: &mut dyn Signaling) -> io::Result<()> {
+    fn finish_endpoint(&mut self, channel: &mut dyn Signaling) -> io::Result<()> {
         self.pending_delay_tenths_ms = None;
         let Some(endpoint) = self.endpoint else {
             return self
@@ -344,7 +370,7 @@ impl State {
         let mut command = vec![label << 4, signal];
         command.extend_from_slice(body);
         tracing::debug!(label, signal, "AVDTP request");
-        channel.send(&command)?;
+        self.signaling_io(channel.send(&command))?;
 
         let deadline = deadline.unwrap_or_else(|| Instant::now() + REQUEST_TIMEOUT);
         while let Some((header, received_signal, length)) = self.receive_until(channel, deadline)? {
@@ -388,7 +414,8 @@ impl State {
         channel: &mut dyn Signaling,
         timeout: Duration,
     ) -> io::Result<Option<(u8, u8, usize)>> {
-        let Some(length) = channel.receive(&mut self.packet, timeout)? else {
+        let received = channel.receive(&mut self.packet, timeout);
+        let Some(length) = self.signaling_io(received)? else {
             return Ok(None);
         };
         if length < 2 {
@@ -442,7 +469,7 @@ impl State {
             return Ok(true);
         };
         let started = tracing::enabled!(tracing::Level::TRACE).then(Instant::now);
-        let result = send(response);
+        let result = self.signaling_io(send(response));
         if let Some(started) = started {
             tracing::trace!(
                 elapsed_us = started.elapsed().as_micros(),
@@ -525,6 +552,113 @@ fn configure_endpoint(
 mod tests {
     use super::*;
     use crate::bluetooth::avdtp::wire::LOCAL_SEID;
+    use std::{cell::RefCell, collections::VecDeque, io::ErrorKind};
+
+    #[derive(Default)]
+    struct Peer {
+        sent: RefCell<Vec<Vec<u8>>>,
+        incoming: VecDeque<io::Result<Vec<u8>>>,
+    }
+
+    impl Signaling for Peer {
+        fn send(&self, packet: &[u8]) -> io::Result<()> {
+            self.sent.borrow_mut().push(packet.to_vec());
+            Ok(())
+        }
+
+        fn receive(&mut self, buffer: &mut [u8], timeout: Duration) -> io::Result<Option<usize>> {
+            assert!(timeout <= REQUEST_TIMEOUT);
+            let Some(packet) = self.incoming.pop_front().transpose()? else {
+                return Ok(None);
+            };
+            buffer[..packet.len()].copy_from_slice(&packet);
+            Ok(Some(packet.len()))
+        }
+    }
+
+    fn configured(open: bool, delay_reporting: bool) -> State {
+        State {
+            label: 0,
+            endpoint: Some(Endpoint {
+                seid: 8,
+                config: Configuration {
+                    rate: SampleRate::Hz48000,
+                    channel_mode: ChannelMode::Stereo,
+                    delay_reporting,
+                },
+                open,
+            }),
+            release_pending: None,
+            pending_delay_tenths_ms: None,
+            pending_reply: None,
+            packet: vec![0; 64],
+        }
+    }
+
+    #[test]
+    fn media_errors_still_close_over_live_signaling() {
+        for kind in [
+            ErrorKind::TimedOut,
+            ErrorKind::WouldBlock,
+            ErrorKind::BrokenPipe,
+        ] {
+            let mut state = configured(true, false);
+            let mut peer = Peer::default();
+            peer.incoming.push_back(Ok(vec![2, CLOSE]));
+            let result = state.finish::<()>(&mut peer, Err(kind.into()));
+            assert_eq!(result.unwrap_err().kind(), kind);
+            assert_eq!(peer.sent.into_inner(), [vec![0, CLOSE, 8]]);
+        }
+    }
+
+    #[test]
+    fn signaling_timeout_releases_endpoint_but_eof_ends_signaling() {
+        for (kind, cleanup) in [
+            (ErrorKind::TimedOut, true),
+            (ErrorKind::UnexpectedEof, false),
+        ] {
+            let mut state = configured(true, false);
+            let mut peer = Peer::default();
+            peer.incoming.push_back(Err(kind.into()));
+            peer.incoming.push_back(Ok(vec![0x12, CLOSE]));
+            let started = state.start(&mut peer);
+            assert_eq!(state.finish(&mut peer, started).unwrap_err().kind(), kind);
+            let mut expected = vec![vec![0, START, 8]];
+            if cleanup {
+                expected.push(vec![0x10, CLOSE, 8]);
+            }
+            assert_eq!(peer.sent.into_inner(), expected);
+        }
+    }
+
+    #[test]
+    fn open_timeout_aborts_configured_endpoint() {
+        let mut state = configured(false, false);
+        let mut peer = Peer::default();
+        let opened = state.open(&mut peer);
+        peer.incoming.push_back(Ok(vec![0x12, ABORT]));
+        assert_eq!(
+            state.finish(&mut peer, opened).unwrap_err().kind(),
+            ErrorKind::TimedOut
+        );
+        assert_eq!(
+            peer.sent.into_inner(),
+            [vec![0, OPEN, 8], vec![0x10, ABORT, 8]]
+        );
+    }
+
+    #[test]
+    fn acknowledges_initial_delay_before_open() -> io::Result<()> {
+        let mut state = configured(false, true);
+        let mut peer = Peer::default();
+        peer.incoming
+            .push_back(Ok(vec![0x40, 0x0d, LOCAL_SEID, 1, 44]));
+        peer.incoming.push_back(Ok(vec![2, OPEN]));
+        state.open(&mut peer)?;
+        assert_eq!(peer.sent.into_inner(), [vec![0x42, 0x0d], vec![0, OPEN, 8]]);
+        assert_eq!(state.take_delay_report(), Some(300));
+        Ok(())
+    }
 
     #[test]
     fn falls_back_to_legacy_capabilities_only_on_rejection() -> io::Result<()> {

@@ -3,6 +3,7 @@ mod input;
 mod volume;
 
 pub(super) use capture::HalCapture;
+pub(crate) use input::OutputRoute;
 pub(crate) use volume::HalVolume;
 
 use super::core_audio::{check, global_property};
@@ -39,7 +40,7 @@ impl<T> Drop for CfOwned<T> {
     }
 }
 
-fn find_object(selector: u32, id: &CStr) -> Option<AudioObjectID> {
+fn find_object(selector: u32, id: &CStr) -> Result<Option<AudioObjectID>, OSStatus> {
     // SAFETY: id is NUL-terminated and this create call returns an owned reference.
     let id = unsafe {
         CfOwned::from_owned(CFStringCreateWithCString(
@@ -47,7 +48,8 @@ fn find_object(selector: u32, id: &CStr) -> Option<AudioObjectID> {
             id.as_ptr(),
             kCFStringEncodingUTF8,
         ))
-    }?;
+    }
+    .ok_or(UNSPECIFIED)?;
     let qualifier = id.as_ptr();
     let mut object = kAudioObjectUnknown;
     let mut size = size_of::<AudioObjectID>() as u32;
@@ -62,10 +64,11 @@ fn find_object(selector: u32, id: &CStr) -> Option<AudioObjectID> {
             (&raw mut object).cast(),
         )
     };
-    (status == 0 && object != kAudioObjectUnknown).then_some(object)
+    check(status)?;
+    Ok((object != kAudioObjectUnknown).then_some(object))
 }
 
-fn driver() -> Option<AudioObjectID> {
+fn driver() -> Result<Option<AudioObjectID>, OSStatus> {
     find_object(
         kAudioHardwarePropertyTranslateBundleIDToPlugIn,
         DRIVER_BUNDLE_ID,
@@ -74,6 +77,8 @@ fn driver() -> Option<AudioObjectID> {
 
 fn device() -> Option<AudioObjectID> {
     find_object(kAudioHardwarePropertyTranslateUIDToDevice, DEVICE_UID)
+        .ok()
+        .flatten()
 }
 
 fn set_property<T>(

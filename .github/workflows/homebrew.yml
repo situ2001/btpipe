@@ -23,8 +23,8 @@ on:
         default: false
 
 concurrency:
-  group: homebrew-bottle
-  cancel-in-progress: false
+  group: homebrew-bottle-${{ github.event_name == 'workflow_dispatch' && !inputs.publish && 'preview' || 'publish' }}
+  queue: max
 
 permissions:
   contents: read

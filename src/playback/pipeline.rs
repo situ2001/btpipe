@@ -25,13 +25,13 @@ pub(super) struct Output<'a> {
     sent_samples: u64,
     report: &'a mut dyn FnMut(Event),
     sent_before: Duration,
-    live: Option<Box<LiveTelemetry>>,
+    meter: Option<Box<LevelMeter>>,
+    live: Option<LiveTelemetry>,
     dsp: DspProcessor,
 }
 
 pub(super) struct LiveTelemetry {
     input: Input,
-    meter: LevelMeter,
     last_packet_at: Option<Instant>,
     trends: StreamTrends,
 }
@@ -40,7 +40,6 @@ impl LiveTelemetry {
     pub(super) fn new(input: Input, started: Instant, rate: SampleRate) -> Self {
         Self {
             input,
-            meter: LevelMeter::new(rate),
             last_packet_at: None,
             trends: StreamTrends::new(started, rate),
         }
@@ -96,7 +95,8 @@ impl<'a> Output<'a> {
         encoder: StreamEncoder,
         report: &'a mut dyn FnMut(Event),
         sent_before: Duration,
-        live: Option<Box<LiveTelemetry>>,
+        metering: bool,
+        live: Option<LiveTelemetry>,
     ) -> Self {
         Self {
             encoder,
@@ -104,6 +104,7 @@ impl<'a> Output<'a> {
             sent_samples: 0,
             report,
             sent_before,
+            meter: metering.then(|| Box::new(LevelMeter::new(config.sample_rate))),
             live,
             dsp: DspProcessor::new(config.sample_rate, config.crossfeed),
         }
@@ -183,8 +184,8 @@ impl<'a> Output<'a> {
 
     fn process_pcm(&mut self, block: &mut PcmBlock) {
         self.dsp.process(block);
-        if let Some(live) = &mut self.live
-            && let Some(reading) = live.meter.observe(block)
+        if let Some(meter) = &mut self.meter
+            && let Some(reading) = meter.observe(block)
         {
             (self.report)(Event::AudioLevel(reading));
         }
@@ -374,7 +375,9 @@ impl<'a> Output<'a> {
         }
         live.last_packet_at = None;
         let input = live.input;
-        live.meter.reset();
+        if let Some(meter) = &mut self.meter {
+            meter.reset();
+        }
         self.flush_trends();
         (self.report)(Event::WaitingForAudio(input));
         None
@@ -404,4 +407,51 @@ fn encode_packet<'a>(
 
 pub(super) fn time_for_samples(samples: u64, rate: SampleRate) -> Duration {
     Duration::from_secs_f64(samples as f64 / f64::from(rate.hz()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::audio::encoder::ldac::{Bitrate, BitrateMode};
+    use crate::playback::telemetry::FLOOR_DB;
+
+    #[test]
+    fn tone_reports_levels_and_spectrum_only_for_tui_without_stream_trends() -> io::Result<()> {
+        let config = StreamConfig {
+            bitrate: BitrateMode::Fixed(Bitrate::DEFAULT),
+            ..StreamConfig::default()
+        };
+        for metering in [false, true] {
+            let encoder = StreamEncoder::new(
+                895,
+                config.sample_rate,
+                config.channel_mode,
+                config.bit_depth,
+                config.bitrate,
+            )?;
+            let mut reading = None;
+            let mut report = |event| {
+                if let Event::AudioLevel(level) = event {
+                    reading = Some(level);
+                }
+            };
+            let mut output =
+                Output::new(config, encoder, &mut report, Duration::ZERO, metering, None);
+            let rate = config.sample_rate.hz() as usize;
+            for start in (0..rate / 20).step_by(FRAMES_PER_BLOCK) {
+                let mut block = std::array::from_fn(|i| {
+                    let phase =
+                        std::f32::consts::TAU * 440.0 * (start + i / 2) as f32 / rate as f32;
+                    phase.sin() * 0.2
+                });
+                output.process_pcm(&mut block);
+            }
+            assert_eq!(reading.is_some(), metering);
+            if let Some(level) = reading {
+                assert!(level.left_rms_db > FLOOR_DB && level.right_rms_db > FLOOR_DB);
+                assert!(level.spectrum_db.iter().any(|&db| f32::from(db) > FLOOR_DB));
+            }
+        }
+        Ok(())
+    }
 }

@@ -91,7 +91,7 @@ impl HalVolume {
     }
 
     fn register(notifier: UnixStream) -> Result<Self, OSStatus> {
-        let driver = driver().ok_or(UNKNOWN_PROPERTY)?;
+        let driver = driver()?.ok_or(UNKNOWN_PROPERTY)?;
         // SAFETY: The address names the custom property on the driver object.
         if unsafe { AudioObjectHasProperty(driver, &global_property(HARDWARE_VOLUME_PROPERTY)) }
             == 0

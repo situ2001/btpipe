@@ -95,8 +95,8 @@ impl<'a> Media<'a> {
         self.state.start(self.channels.signaling())
     }
 
-    pub(super) fn finish_endpoint(&mut self) -> io::Result<()> {
-        self.state.finish_endpoint(self.channels.signaling())
+    pub(super) fn finish<T>(&mut self, result: io::Result<T>) -> io::Result<T> {
+        self.state.finish(self.channels.signaling(), result)
     }
 
     pub(crate) fn take_delay_report(&mut self) -> Option<u16> {

@@ -129,7 +129,7 @@ fn next_event(
             if let Some(key) = media_key {
                 return Ok(Some(AvrcpEvent::MediaKey(key)));
             }
-        } else if let Some(reply) = parse_reply(&packet)? {
+        } else if let Some(reply) = parse_reply(&packet) {
             return Ok(Some(AvrcpEvent::Volume(packet[0] >> 4, reply)));
         }
     }
@@ -250,32 +250,29 @@ fn answer_peer_command(mut packet: Vec<u8>) -> (Vec<u8>, Option<MediaKey>) {
     (packet, None)
 }
 
-fn parse_reply(packet: &[u8]) -> io::Result<Option<VolumeReply>> {
+fn parse_reply(packet: &[u8]) -> Option<VolumeReply> {
     if packet[0] & 1 != 0 {
-        return Ok((packet[1..3] == AVRCP_PROFILE).then_some(VolumeReply::Rejected));
+        return (packet[1..3] == AVRCP_PROFILE).then_some(VolumeReply::Rejected);
     }
     if packet[5] != VENDOR_DEPENDENT
         || !matches!(packet[9], REGISTER_NOTIFICATION | SET_ABSOLUTE_VOLUME)
     {
-        return Ok(None);
+        return None;
     }
     let response = packet[3] & 0x0f;
     let params = &packet[13..];
     match (packet[9], response, params) {
         (REGISTER_NOTIFICATION, INTERIM, [VOLUME_CHANGED, volume]) => {
-            Ok(Some(VolumeReply::Interim(volume & MAX_VOLUME)))
+            Some(VolumeReply::Interim(volume & MAX_VOLUME))
         }
         (REGISTER_NOTIFICATION, CHANGED, [VOLUME_CHANGED, volume]) => {
-            Ok(Some(VolumeReply::Changed(volume & MAX_VOLUME)))
+            Some(VolumeReply::Changed(volume & MAX_VOLUME))
         }
-        (REGISTER_NOTIFICATION, INTERIM | CHANGED, [event, ..]) if *event != VOLUME_CHANGED => {
-            Ok(None)
-        }
-        (SET_ABSOLUTE_VOLUME, ACCEPTED, [volume]) => {
-            Ok(Some(VolumeReply::Set(volume & MAX_VOLUME)))
-        }
-        (_, NOT_IMPLEMENTED | 0x0a, _) => Ok(Some(VolumeReply::Rejected)),
-        _ => Err(invalid_packet("unexpected AVRCP volume response")),
+        (REGISTER_NOTIFICATION, INTERIM | CHANGED, [event, ..]) if *event != VOLUME_CHANGED => None,
+        (SET_ABSOLUTE_VOLUME, ACCEPTED, [volume]) => Some(VolumeReply::Set(volume & MAX_VOLUME)),
+        // Framing is intact. Fail only the matching volume transaction so
+        // the next packet can still deliver a media key.
+        _ => Some(VolumeReply::Rejected),
     }
 }
 
@@ -326,7 +323,7 @@ mod tests {
             VolumeReply::Set(80),
         ] {
             let length = packet_len(&received)?.unwrap();
-            assert_eq!(parse_reply(&received[..length])?, Some(reply));
+            assert_eq!(parse_reply(&received[..length]), Some(reply));
             received.drain(..length);
         }
         assert!(received.is_empty());
@@ -356,10 +353,17 @@ mod tests {
         let mut rejected = command(3, NOT_IMPLEMENTED, REGISTER_NOTIFICATION, &[]);
         rejected[0] |= RESPONSE;
         received.extend(rejected);
+        let mut malformed = command(4, ACCEPTED, SET_ABSOLUTE_VOLUME, &[]);
+        malformed[0] |= RESPONSE;
+        received.extend(malformed);
         received.extend([0x50, 0x11, 0x0e, 0, PANEL, PASS_THROUGH, OP_PLAY, 0]);
         assert_eq!(
             next_event(&mut received, |_| panic!("unexpected reply"))?,
             Some(AvrcpEvent::Volume(3, VolumeReply::Rejected))
+        );
+        assert_eq!(
+            next_event(&mut received, |_| panic!("unexpected reply"))?,
+            Some(AvrcpEvent::Volume(4, VolumeReply::Rejected))
         );
         let event = next_event(&mut received, |reply| {
             assert_eq!(reply[5], PASS_THROUGH);

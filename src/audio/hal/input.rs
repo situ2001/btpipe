@@ -5,6 +5,7 @@ use crate::{
         CHANNELS, ChunkHeader, FRAME_BYTES, MAX_CHUNK_FRAMES, OUTPUT_LATENCY_TENTHS_MS, PCM_CHUNK,
         READER_LEASE, SAMPLE_RATE, SUPPORTED_SAMPLE_RATES,
     },
+    stream_wake,
 };
 use block2::RcBlock;
 use coreaudio_sys::{
@@ -29,6 +30,12 @@ const MIX_FRAMES: f64 = 512.0;
 const RETRY_INTERVAL: Duration = Duration::from_millis(2);
 const IDLE_INTERVAL: Duration = Duration::from_millis(32);
 const READER_HEARTBEAT_NS: u64 = 2_000_000_000;
+
+fn loaded_driver() -> io::Result<AudioObjectID> {
+    driver()
+        .map_err(|status| status_error("query btpipe Output driver", status))?
+        .ok_or_else(driver_missing)
+}
 
 fn driver_missing() -> io::Error {
     io::Error::new(
@@ -100,13 +107,41 @@ impl DefaultOutputGuard {
 
 impl Drop for DefaultOutputGuard {
     fn drop(&mut self) {
-        if default_output_device() == Some(self.target) {
+        if device() == Some(self.target) && default_output_device() == Some(self.target) {
             let _ = set_default_output_device(self.previous);
         }
     }
 }
 
+// Keep the device published until the parent restores the route, even if
+// the worker releases its own lease before the parent reaps it.
+pub(crate) struct OutputRoute {
+    _default_output: DefaultOutputGuard,
+    _heartbeat: Heartbeat,
+    _lease: ReaderLease,
+}
+
+impl OutputRoute {
+    pub(crate) fn switch_to_btpipe() -> Option<Self> {
+        let driver = loaded_driver().ok()?;
+        let lease = ReaderLease::acquire(driver).ok()?;
+        Some(Self {
+            _default_output: DefaultOutputGuard::switch_to(device()?)?,
+            _heartbeat: Heartbeat::start(driver),
+            _lease: lease,
+        })
+    }
+}
+
 struct ReaderLease(AudioObjectID);
+
+impl ReaderLease {
+    fn acquire(driver: AudioObjectID) -> io::Result<Self> {
+        set_reader_active(driver, true)
+            .map_err(|status| status_error("publish btpipe Output", status))?;
+        Ok(Self(driver))
+    }
+}
 
 impl Drop for ReaderLease {
     fn drop(&mut self) {
@@ -248,18 +283,17 @@ pub(super) struct HalInput {
 
 impl HalInput {
     pub(super) fn preflight() -> io::Result<()> {
-        driver().map(|_| ()).ok_or_else(driver_missing)
+        loaded_driver().map(|_| ())
     }
 
     pub(super) fn open(auto_output: bool) -> io::Result<Self> {
-        let driver = driver().ok_or_else(driver_missing)?;
-        set_reader_active(driver, true)
-            .map_err(|status| status_error("publish btpipe Output", status))?;
-        let lease = ReaderLease(driver);
+        let driver = loaded_driver()?;
+        let lease = ReaderLease::acquire(driver)?;
 
         // coreaudiod publishes the device asynchronously after the first lease.
         let deadline = Instant::now() + Duration::from_secs(3);
         let device = loop {
+            stream_wake::check_stop()?;
             if let Some(device) = device() {
                 break device;
             }
@@ -267,7 +301,7 @@ impl HalInput {
             if now >= deadline {
                 return Err(io::Error::other("coreaudiod did not publish btpipe Output"));
             }
-            crate::run_loop::wait_until(deadline.min(now + Duration::from_millis(50)));
+            crate::run_loop::wait_until(deadline.min(now + stream_wake::STOP_CHECK_INTERVAL));
         };
 
         let mut sample_rate = SAMPLE_RATE;

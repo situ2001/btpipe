@@ -263,7 +263,6 @@ impl PublicChannel {
             let status =
                 unsafe { channel.writeSync_length(packet.as_ptr().cast_mut().cast(), length) };
             check_status("write L2CAP packet", status)
-                .map_err(|error| io::Error::new(io::ErrorKind::BrokenPipe, error))
         })
     }
 

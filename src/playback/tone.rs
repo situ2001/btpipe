@@ -20,15 +20,17 @@ use std::{
 pub(crate) fn play_test_tone(
     query: &str,
     backend: Backend,
+    metering: bool,
     report: &mut dyn FnMut(Event),
 ) -> io::Result<()> {
     let wake = stream_wake::watch_stop(matches!(backend, Backend::ClassicXpc { .. }))?;
-    play(query, backend, report, wake.as_ref()).or_else(super::finish_on_stop)
+    play(query, backend, metering, report, wake.as_ref()).or_else(super::finish_on_stop)
 }
 
 fn play(
     query: &str,
     backend: Backend,
+    metering: bool,
     report: &mut dyn FnMut(Event),
     wake: Option<&StreamWake>,
 ) -> io::Result<()> {
@@ -43,7 +45,7 @@ fn play(
     };
     let sent = link.with_stream(config, report, |media, encoder, _, _, report| {
         let mut driver = media.drive(wake)?;
-        let mut output = Output::new(config, encoder, report, Duration::ZERO, None);
+        let mut output = Output::new(config, encoder, report, Duration::ZERO, metering, None);
         let phase_per_frame = TAU * TONE_HZ / f64::from(SAMPLE_RATE);
         let start = Instant::now();
         let mut block = [0.0; SAMPLES_PER_BLOCK];

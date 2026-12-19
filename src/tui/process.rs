@@ -1,8 +1,8 @@
 use super::protocol::Event;
 use crate::{
-    audio::{capture::Input, encoder::ldac::BitrateMode},
+    audio::{capture::Input, encoder::ldac::BitrateMode, hal::OutputRoute},
     bluetooth::Backend,
-    playback::StreamConfig,
+    playback::{self, StreamConfig},
 };
 use clap::ValueEnum;
 use std::{
@@ -43,6 +43,9 @@ pub(super) enum Update {
 pub(super) struct Worker {
     child: Child,
     events: Receiver<io::Result<Event>>,
+    route_on_capture: bool,
+    // Fields drop after Worker::drop has reaped a force-quit child.
+    output_route: Option<OutputRoute>,
 }
 
 impl Worker {
@@ -92,9 +95,6 @@ impl Worker {
             if options.follow_rate {
                 command.arg("--follow-rate");
             }
-            if options.auto_output {
-                command.arg("--auto-output");
-            }
         }
         let mut child = command
             .arg("--")
@@ -109,7 +109,14 @@ impl Worker {
             .spawn()?;
         let stdout = child.stdout.take();
         let (sender, events) = mpsc::channel();
-        let worker = Self { child, events };
+        let worker = Self {
+            child,
+            events,
+            route_on_capture: operation == Operation::Stream
+                && options.auto_output
+                && matches!(options.input, Input::Hal),
+            output_route: None,
+        };
         thread::Builder::new().spawn(move || {
             let Some(stdout) = stdout else {
                 panic!("the worker was spawned with piped stdout");
@@ -135,13 +142,24 @@ impl Worker {
 
     pub(super) fn poll(&mut self) -> io::Result<Option<Update>> {
         match self.events.try_recv() {
-            Ok(event) => event.map(|event| Some(Update::Event(event))),
+            Ok(event) => {
+                let event = event?;
+                // CaptureReady repeats on reconfiguration. Never override a later manual switch.
+                if matches!(event, Event::Playback(playback::Event::CaptureReady { .. }))
+                    && std::mem::take(&mut self.route_on_capture)
+                    && self.child.try_wait()?.is_none()
+                {
+                    self.output_route = OutputRoute::switch_to_btpipe();
+                }
+                Ok(Some(Update::Event(event)))
+            }
             Err(TryRecvError::Empty) => Ok(None),
             Err(TryRecvError::Disconnected) => Ok(self.child.try_wait()?.map(Update::Finished)),
         }
     }
 
     pub(super) fn stop(&mut self) -> io::Result<()> {
+        self.route_on_capture = false;
         if self.child.try_wait()?.is_none() {
             // SAFETY: An unreaped Child owns this PID, so it cannot have been reused.
             if unsafe { libc::kill(self.child.id().cast_signed(), libc::SIGTERM) } != 0 {

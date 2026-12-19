@@ -116,7 +116,7 @@ fn stream(
                 }
                 let telemetry = options.telemetry.then(|| {
                     let started = *trend_started.get_or_insert_with(Instant::now);
-                    Box::new(LiveTelemetry::new(input, started, config.sample_rate))
+                    LiveTelemetry::new(input, started, config.sample_rate)
                 });
                 report(Event::CaptureReady {
                     input,
@@ -136,7 +136,8 @@ fn stream(
                         report(Event::VolumeChanged(VolumeState::Software));
                     }
                 }
-                let mut output = Output::new(config, encoder, report, sent, telemetry);
+                let mut output =
+                    Output::new(config, encoder, report, sent, options.telemetry, telemetry);
                 output.run(
                     media,
                     capture,

@@ -149,7 +149,7 @@ fn execute(command: Command, tui_worker: bool, report: &mut dyn FnMut(Event)) ->
             });
         }
         Command::Test { bluetooth, headset } => {
-            playback::play_test_tone(&headset, bluetooth.backend(), &mut |event| {
+            playback::play_test_tone(&headset, bluetooth.backend(), tui_worker, &mut |event| {
                 report(Event::Playback(event));
             })?;
         }

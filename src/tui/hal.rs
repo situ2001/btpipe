@@ -261,9 +261,15 @@ pub(super) fn apply(action: HalAction) -> io::Result<()> {
 
     let should_be_loaded = action != HalAction::Uninstall;
     let deadline = Instant::now() + Duration::from_secs(8);
-    while Instant::now() < deadline {
-        if is_loaded()? == should_be_loaded {
+    loop {
+        // A failed query during restart does not establish that the plug-in is absent.
+        let loaded = is_loaded();
+        if matches!(&loaded, Ok(value) if *value == should_be_loaded) {
             return Ok(());
+        }
+        if Instant::now() >= deadline {
+            loaded?;
+            break;
         }
         thread::sleep(Duration::from_millis(200));
     }
