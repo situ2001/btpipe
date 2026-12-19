@@ -45,12 +45,8 @@ impl StreamWake {
     }
 }
 
-pub(crate) fn watch_stop(use_wake_pipe: bool) -> io::Result<Option<StreamWake>> {
-    let wake = if use_wake_pipe {
-        Some(open_pipe()?)
-    } else {
-        None
-    };
+pub(crate) fn watch_stop() -> io::Result<StreamWake> {
+    let wake = open_pipe()?;
     let mut action = libc::sigaction {
         sa_sigaction: request_stop as *const () as libc::sighandler_t,
         sa_mask: 0,

@@ -1,9 +1,8 @@
 pub(crate) mod avdtp;
 pub(crate) mod avrcp;
-mod classic_xpc;
-mod public;
+mod classic;
 
-pub(crate) use self::public::{device_inventory, paired_devices};
+pub(crate) use classic::{DeviceInventory, run_channel_owner};
 use std::{ffi::CString, io, time::Duration};
 
 pub(crate) const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
@@ -12,7 +11,6 @@ pub(crate) const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 pub(crate) struct Device {
     pub address: String,
     pub name: String,
-    pub paired: bool,
     pub connected: bool,
 }
 
@@ -24,6 +22,10 @@ impl Device {
     pub(crate) fn normalized_address(&self) -> String {
         self.address.replace('-', ":").to_ascii_lowercase()
     }
+}
+
+pub(crate) fn paired_devices() -> io::Result<Vec<Device>> {
+    DeviceInventory::default().refresh()
 }
 
 pub(crate) fn paired_device(query: &str) -> io::Result<Device> {
@@ -42,10 +44,4 @@ pub(crate) fn paired_device(query: &str) -> io::Result<Device> {
         ));
     }
     Ok(device)
-}
-
-#[derive(Clone, Copy, Debug)]
-pub(crate) enum Backend {
-    Public,
-    ClassicXpc { takeover: bool },
 }

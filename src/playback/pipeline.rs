@@ -7,7 +7,7 @@ use crate::{
         capture::{Input, SystemAudio},
         dsp::DspProcessor,
         encoder::ldac::{ChannelMode, Packet, StreamEncoder},
-        pcm::{FRAMES_PER_BLOCK, PcmBlock, SampleRate},
+        pcm::{PcmBlock, SampleRate},
     },
     bluetooth::avdtp::{Driver, InputWait, Media, Submission},
     stream_wake::StreamWake,
@@ -77,7 +77,6 @@ impl StreamInputs<'_> {
 
 struct SubmittedPacket {
     sent: io::Result<bool>,
-    serviced_signaling: bool,
     samples: u32,
     payload_bytes: usize,
     started: Instant,
@@ -141,7 +140,7 @@ impl<'a> Output<'a> {
         media: &mut Media<'_>,
         capture: &mut SystemAudio,
         mut delay: DelayReport,
-        wake: Option<&StreamWake>,
+        wake: &StreamWake,
         inputs: &StreamInputs<'_>,
     ) -> io::Result<Option<StreamConfig>> {
         self.flush_volume_state(inputs.remote);
@@ -159,7 +158,6 @@ impl<'a> Output<'a> {
         delay: &mut DelayReport,
         inputs: &StreamInputs<'_>,
     ) -> io::Result<Option<StreamConfig>> {
-        let poll_interval = time_for_samples(FRAMES_PER_BLOCK as u64, self.config.sample_rate);
         let mut wait = InputWait::Ready;
         loop {
             if !driver.wait_for_input(wait, |pending| {
@@ -190,9 +188,7 @@ impl<'a> Output<'a> {
             if let Some(block) = block
                 && let Some(packet) = self.submit(driver, block.samples)?
             {
-                if packet.serviced_signaling {
-                    delay.flush(driver.take_delay_report(), Some(capture), self.report);
-                }
+                delay.flush(driver.take_delay_report(), Some(capture), self.report);
                 if !self.record_sent(packet)? {
                     return Ok(None);
                 }
@@ -215,10 +211,7 @@ impl<'a> Output<'a> {
                     .into_iter()
                     .flatten()
                     .min();
-                InputWait::Idle {
-                    poll_interval,
-                    deadline,
-                }
+                InputWait::Idle { deadline }
             };
         }
     }
@@ -324,36 +317,24 @@ impl<'a> Output<'a> {
         };
         let samples = packet.samples;
         let payload_bytes = packet.payload_len();
-        let (started, submission) = driver.submit(packet.bytes);
+        let Submission {
+            started,
+            sent,
+            gate_missed,
+        } = driver.submit(packet.bytes);
         let completed = Instant::now();
-        let (sent, serviced_signaling) = match submission {
-            Submission::Blocking(sent) => {
-                trace!(
-                    sample_start = self.sent_samples,
-                    pcm_frames = samples,
-                    packet_bytes = packet.bytes.len(),
-                    elapsed_us = (completed - started).as_micros(),
-                    ok = sent.is_ok(),
-                    "LDAC media send"
-                );
-                (sent.map(|()| true), false)
-            }
-            Submission::Live { sent, gate_missed } => {
-                trace!(
-                    sample_start = self.sent_samples,
-                    pcm_frames = samples,
-                    packet_bytes = packet.bytes.len(),
-                    elapsed_us = (completed - started).as_micros(),
-                    gate_missed,
-                    submitted = matches!(sent, Ok(true)),
-                    "LDAC media send"
-                );
-                (sent, true)
-            }
-        };
+        trace!(
+            sample_start = self.sent_samples,
+            pcm_frames = samples,
+            packet_bytes = packet.bytes.len(),
+            elapsed_us = (completed - started).as_micros(),
+            gate_missed,
+            submitted = matches!(sent, Ok(true)),
+            "LDAC media send"
+        );
         Ok(Some(SubmittedPacket {
             sent,
-            serviced_signaling,
+
             samples,
             payload_bytes,
             started,
@@ -491,7 +472,7 @@ mod tests {
         audio::{
             dsp::CrossfeedMode,
             encoder::ldac::{BitDepth, Bitrate, BitrateMode},
-            pcm::SAMPLES_PER_BLOCK,
+            pcm::{FRAMES_PER_BLOCK, SAMPLES_PER_BLOCK},
         },
         playback::telemetry::FLOOR_DB,
     };
@@ -519,7 +500,6 @@ mod tests {
     fn sent_packet(now: Instant) -> SubmittedPacket {
         SubmittedPacket {
             sent: Ok(true),
-            serviced_signaling: false,
             samples: 128,
             payload_bytes: 330,
             started: now,

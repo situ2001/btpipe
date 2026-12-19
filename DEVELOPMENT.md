@@ -24,8 +24,8 @@ Before running `stream` with the default HAL input, launch the TUI with `cargo r
 ```sh
 cargo run --release
 cargo run --release -- list
-cargo run --release -- stream --xpc --takeover 'Your headset'
-cargo run --release -- test --xpc --takeover 'Your headset'
+cargo run --release -- stream --takeover 'Your headset'
+cargo run --release -- test --takeover 'Your headset'
 ```
 
 `cargo package --locked` builds from the extracted `.crate` to verify that the package contains the sources for both the CLI and the HAL driver.
@@ -42,7 +42,7 @@ bash scripts/build-hal.sh test
 Enable trace logging for CLI subcommands via `RUST_LOG`:
 
 ```sh
-RUST_LOG=btpipe=trace cargo run --release -- stream --xpc --takeover 'Your headset'
+RUST_LOG=btpipe=trace cargo run --release -- stream --takeover 'Your headset'
 ```
 
 ## Update the Homebrew bottle

@@ -40,7 +40,6 @@ pub(super) enum Action {
     ToggleFollowRate,
     ToggleTakeover,
     SwitchInput,
-    SwitchBackend,
     ManageHal,
     MoveSetting(isize),
     AdjustSetting(isize),

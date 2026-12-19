@@ -1,6 +1,6 @@
 use super::{
     REQUEST_TIMEOUT,
-    classic_xpc::{Channel, Role},
+    classic::{Channel, Role},
 };
 use std::{
     ffi::CStr,
@@ -168,7 +168,7 @@ fn invalid_packet(message: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message)
 }
 
-// The Classic XPC descriptor is a byte stream. The supported AV/C opcodes
+// The Classic descriptor is a byte stream. The supported AV/C opcodes
 // carry a fixed operand size or a length field after the single AVCTP header.
 fn packet_len(bytes: &[u8]) -> io::Result<Option<usize>> {
     if bytes.len() < 3 {
@@ -176,7 +176,7 @@ fn packet_len(bytes: &[u8]) -> io::Result<Option<usize>> {
     }
     if bytes[0] & 0x0c != 0 {
         return Err(invalid_packet(
-            "fragmented AVCTP packets are unsupported by Classic XPC framing",
+            "fragmented AVCTP packets are unsupported by Classic framing",
         ));
     }
     if bytes[0] & 1 != 0 {

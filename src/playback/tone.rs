@@ -8,7 +8,6 @@ use crate::{
         encoder::ldac::{Bitrate, BitrateMode},
         pcm::{FRAMES_PER_BLOCK, SAMPLE_RATE, SAMPLES_PER_BLOCK},
     },
-    bluetooth::Backend,
     stream_wake::{self, StreamWake},
 };
 use std::{
@@ -19,26 +18,26 @@ use std::{
 
 pub(crate) fn play_test_tone(
     query: &str,
-    backend: Backend,
+    takeover: bool,
     metering: bool,
     report: &mut dyn FnMut(Event),
 ) -> io::Result<()> {
-    let wake = stream_wake::watch_stop(matches!(backend, Backend::ClassicXpc { .. }))?;
-    play(query, backend, metering, report, wake.as_ref()).or_else(super::finish_on_stop)
+    let wake = stream_wake::watch_stop()?;
+    play(query, takeover, metering, report, &wake).or_else(super::finish_on_stop)
 }
 
 fn play(
     query: &str,
-    backend: Backend,
+    takeover: bool,
     metering: bool,
     report: &mut dyn FnMut(Event),
-    wake: Option<&StreamWake>,
+    wake: &StreamWake,
 ) -> io::Result<()> {
     const TONE_FRAMES: usize = 2 * SAMPLE_RATE as usize;
     const TONE_HZ: f64 = 440.0;
     const AMPLITUDE: f32 = 0.2;
 
-    let mut link = PlaybackLink::connect(query, backend, report)?;
+    let mut link = PlaybackLink::connect(query, takeover, report)?;
     let config = StreamConfig {
         bitrate: BitrateMode::Fixed(Bitrate::DEFAULT),
         ..StreamConfig::default()

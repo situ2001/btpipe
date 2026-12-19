@@ -7,7 +7,7 @@ use crate::{
         encoder::ldac::{BitDepth, Bitrate, BitrateMode, ChannelMode},
         pcm::SampleRate,
     },
-    bluetooth::{self, Backend, avdtp::Session},
+    bluetooth::{self, avdtp::Session},
     playback::{self, StreamConfig, StreamOptions},
     tui::{
         self,
@@ -31,7 +31,14 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    /// List paired Bluetooth devices
+    #[command(hide = true)]
+    ClassicChannel {
+        address: String,
+        psm: u16,
+        #[arg(long)]
+        takeover: bool,
+    },
+    /// List paired Bluetooth Classic devices
     List,
     /// Open the interactive playback console (default)
     Tui,
@@ -87,30 +94,20 @@ enum Command {
 
 #[derive(Args)]
 struct BluetoothArgs {
-    /// Use the Classic Bluetooth XPC backend
+    /// Release the system connection first. This can interrupt calls and other profiles
     #[arg(long)]
-    xpc: bool,
-    /// Let the CLI release the headset's system connection
-    #[arg(long, requires = "xpc")]
     takeover: bool,
-}
-
-impl BluetoothArgs {
-    fn backend(self) -> Backend {
-        if self.xpc {
-            Backend::ClassicXpc {
-                takeover: self.takeover,
-            }
-        } else {
-            Backend::Public
-        }
-    }
 }
 
 pub(crate) fn run() -> ExitCode {
     let cli = Cli::parse();
     let result = match cli.command.unwrap_or(Command::Tui) {
         Command::Tui => tui::run(),
+        Command::ClassicChannel {
+            address,
+            psm,
+            takeover,
+        } => bluetooth::run_channel_owner(&address, psm, takeover),
         command => {
             let logs = logging::Logs::start();
             let result = if cli.tui_events {
@@ -147,7 +144,7 @@ fn execute(command: Command, tui_worker: bool, report: &mut dyn FnMut(Event)) ->
         }
         Command::Probe { bluetooth, headset } => {
             let device = bluetooth::paired_device(&headset)?;
-            let mut session = Session::connect(&device, bluetooth.backend())?;
+            let mut session = Session::connect(&device, bluetooth.takeover)?;
             let sinks = session.sinks()?;
             report(Event::Probe {
                 device: device.name,
@@ -155,7 +152,7 @@ fn execute(command: Command, tui_worker: bool, report: &mut dyn FnMut(Event)) ->
             });
         }
         Command::Test { bluetooth, headset } => {
-            playback::play_test_tone(&headset, bluetooth.backend(), tui_worker, &mut |event| {
+            playback::play_test_tone(&headset, bluetooth.takeover, tui_worker, &mut |event| {
                 report(Event::Playback(event));
             })?;
         }
@@ -175,7 +172,7 @@ fn execute(command: Command, tui_worker: bool, report: &mut dyn FnMut(Event)) ->
             let bitrate = bitrate.for_rate(sample_rate).map_err(io::Error::other)?;
             playback::stream_system_audio(
                 &headset,
-                bluetooth.backend(),
+                bluetooth.takeover,
                 input,
                 StreamOptions {
                     config: StreamConfig {
@@ -194,7 +191,7 @@ fn execute(command: Command, tui_worker: bool, report: &mut dyn FnMut(Event)) ->
                 &mut |event| report(Event::Playback(event)),
             )?;
         }
-        Command::Tui => unreachable!("the TUI owns its terminal and event loop"),
+        Command::Tui | Command::ClassicChannel { .. } => unreachable!("handled before logging"),
     }
     Ok(())
 }
@@ -371,7 +368,6 @@ mod cli_tests {
             "btpipe",
             "--tui-events",
             "stream",
-            "--xpc",
             "--takeover",
             "--reconnect",
             "--input",
@@ -384,26 +380,22 @@ mod cli_tests {
         .unwrap();
         assert!(cli.tui_events);
         assert!(
-            matches!(cli.command, Some(Command::Stream { bluetooth: BluetoothArgs { xpc: true, takeover: true }, input: Input::Hal, bitrate: BitrateArg::Auto, reconnect: true, headset, .. }) if headset == "00-1A-7D-DA-71-13")
+            matches!(cli.command, Some(Command::Stream { bluetooth: BluetoothArgs { takeover: true }, input: Input::Hal, bitrate: BitrateArg::Auto, reconnect: true, headset, .. }) if headset == "00-1A-7D-DA-71-13")
         );
     }
 
     #[test]
     fn test_tone_accepts_a_paired_headset_and_bluetooth_flags() {
-        let cli =
-            Cli::try_parse_from(["btpipe", "test", "--xpc", "--takeover", "Headset"]).unwrap();
+        let cli = Cli::try_parse_from(["btpipe", "test", "--takeover", "Headset"]).unwrap();
         let Some(Command::Test { bluetooth, headset }) = cli.command else {
             panic!("expected the headset test command");
         };
         assert_eq!(headset, "Headset");
-        assert!(matches!(
-            bluetooth.backend(),
-            Backend::ClassicXpc { takeover: true }
-        ));
+        assert!(bluetooth.takeover);
     }
 
     #[test]
-    fn defaults_to_public_backend_hal_and_abr() {
+    fn defaults_to_hal_and_abr_without_takeover() {
         let cli = Cli::try_parse_from(["btpipe", "stream", "Your headset"]).unwrap();
         let Some(Command::Stream {
             bluetooth,
@@ -416,34 +408,8 @@ mod cli_tests {
         else {
             panic!("expected an adaptive HAL stream");
         };
-        assert!(matches!(bluetooth.backend(), Backend::Public));
+        assert!(!bluetooth.takeover);
         assert_eq!(headset, "Your headset");
-    }
-
-    #[test]
-    fn takeover_requires_xpc() {
-        let Err(error) = Cli::try_parse_from(["btpipe", "stream", "--takeover", "Headset"])
-        else {
-            panic!("expected XPC to be required");
-        };
-        assert_eq!(error.kind(), ErrorKind::MissingRequiredArgument);
-        assert!(error.to_string().contains("--xpc"));
-
-        let cli =
-            Cli::try_parse_from(["btpipe", "stream", "--xpc", "--takeover", "Headset"]).unwrap();
-        let Some(Command::Stream {
-            bluetooth,
-            input: Input::Hal,
-            bitrate: BitrateArg::Auto,
-            ..
-        }) = cli.command
-        else {
-            panic!("expected an adaptive HAL stream");
-        };
-        assert!(matches!(
-            bluetooth.backend(),
-            Backend::ClassicXpc { takeover: true }
-        ));
     }
 
     #[test]

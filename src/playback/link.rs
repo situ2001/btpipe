@@ -5,7 +5,7 @@ use crate::{
         pcm::SampleRate,
     },
     bluetooth::{
-        self, Backend, Device,
+        self, Device,
         avdtp::{Media, Session, Sink},
     },
     stream_wake,
@@ -22,13 +22,13 @@ pub(super) struct PlaybackLink {
 impl PlaybackLink {
     pub(super) fn connect(
         query: &str,
-        backend: Backend,
+        takeover: bool,
         report: &mut dyn FnMut(Event),
     ) -> io::Result<Self> {
         report(Event::Connecting);
         let device = bluetooth::paired_device(query)?;
         stream_wake::check_stop()?;
-        let mut session = Session::connect(&device, backend)?;
+        let mut session = Session::connect(&device, takeover)?;
         stream_wake::check_stop()?;
         report(Event::Negotiating);
         let sinks = session.sinks()?;

@@ -10,7 +10,7 @@ use super::{
 };
 use crate::{
     audio::{capture::Input, encoder::ldac::ChannelMode, pcm::SampleRate},
-    bluetooth::{Backend, Device, avdtp::Sink},
+    bluetooth::{Device, avdtp::Sink},
     playback::{
         self, StreamConfig, VolumeState,
         telemetry::{FLOOR_DB, LevelReading, SPECTRUM_BANDS},
@@ -40,7 +40,6 @@ pub(super) struct App {
     preferences: Preferences,
     probes: HashMap<String, Vec<Sink>>,
     hal_status: Option<HalStatus>,
-    next_refresh: Instant,
 }
 
 #[derive(Clone, Copy)]
@@ -205,7 +204,6 @@ struct Settings {
     follow_rate: bool,
     auto_output: bool,
     reconnect: bool,
-    classic_xpc: bool,
     takeover: bool,
 }
 
@@ -290,7 +288,7 @@ impl App {
         let follow_rate = preferences.follow_source_rate();
         let auto_output = preferences.auto_output();
         Ok(Self {
-            devices: Devices::default(),
+            devices: Devices::new()?,
             trends: Trends::default(),
             focus: Focus::Devices,
             settings: Settings {
@@ -299,7 +297,6 @@ impl App {
                 follow_rate,
                 auto_output,
                 reconnect: preferences.auto_reconnect(),
-                classic_xpc: true,
                 takeover: true,
             },
             device_profiles,
@@ -313,7 +310,6 @@ impl App {
             preferences,
             probes: HashMap::new(),
             hal_status: None,
-            next_refresh: Instant::now(),
         })
     }
 
@@ -328,10 +324,9 @@ impl App {
             active.meter.decay(now);
         }
         let active_device = self.active.as_ref().map(|active| &active.device);
-        if now >= self.next_refresh && self.dialog.is_none() {
+        if self.dialog.is_none() {
             self.devices
-                .refresh(active_device, self.last_takeover.as_deref());
-            self.next_refresh = Instant::now() + Duration::from_secs(2);
+                .tick(now, active_device, self.last_takeover.as_deref());
         }
         let tracked = active_device
             .or_else(|| self.devices.selected())
@@ -340,15 +335,8 @@ impl App {
     }
 
     pub(super) fn options(&self) -> Options {
-        let backend = if self.settings.classic_xpc {
-            Backend::ClassicXpc {
-                takeover: self.settings.takeover,
-            }
-        } else {
-            Backend::Public
-        };
         Options {
-            backend,
+            takeover: self.settings.takeover,
             input: self.settings.input,
             stream: self.resolved_stream_settings().0,
             follow_rate: self.settings.follow_rate,
@@ -380,10 +368,6 @@ impl App {
             (&self.active, &self.settings_editor),
             (Some(active), Some(editor)) if editor.draft != active.options.stream
         )
-    }
-
-    fn can_start_selected(&self) -> bool {
-        self.devices.selected().is_some_and(|device| device.paired)
     }
 
     pub(super) fn key_context(&self) -> Context {
@@ -420,8 +404,8 @@ impl App {
                 }
                 Some(_) => Context::Busy,
                 None if self.devices.entries.is_empty() => Context::Busy,
-                None if !self.can_start_selected() => Context::DevicesUnavailable,
-                None if self.options().uses_takeover() => Context::Takeover,
+                None if self.devices.selected().is_none() => Context::DevicesUnavailable,
+                None if self.settings.takeover => Context::Takeover,
                 None => Context::Devices,
             },
             Focus::MoreActions => Context::MoreActions,
@@ -446,7 +430,7 @@ impl App {
             });
         }
         if self.active.is_none() {
-            let test = if self.options().uses_takeover() {
+            let test = if self.settings.takeover {
                 "Take over & play test tone"
             } else {
                 "Play test tone"
@@ -455,18 +439,7 @@ impl App {
                 Input::Hal => "HAL",
                 Input::Tap => "Process Tap",
             };
-            let backend_value = if self.settings.classic_xpc {
-                "Classic XPC"
-            } else {
-                "Public"
-            };
-            let takeover_value = if self.options().uses_takeover() {
-                "On"
-            } else if !self.settings.classic_xpc {
-                "Off (XPC)"
-            } else {
-                "Off"
-            };
+            let takeover_value = if self.settings.takeover { "On" } else { "Off" };
             items.extend([
                 MenuItem {
                     label: "Probe LDAC support",
@@ -510,11 +483,6 @@ impl App {
                         "Off"
                     }),
                     action: Action::ToggleFollowRate,
-                },
-                MenuItem {
-                    label: "Bluetooth backend",
-                    value: Some(backend_value),
-                    action: Action::SwitchBackend,
                 },
                 MenuItem {
                     label: "Takeover",
@@ -592,7 +560,6 @@ impl App {
                         | Action::ToggleFollowRate
                         | Action::ToggleTakeover
                         | Action::SwitchInput
-                        | Action::SwitchBackend
                 );
                 if keep_open {
                     self.perform(chosen);
@@ -604,7 +571,7 @@ impl App {
             }
             Action::Probe => self.start(Operation::Probe),
             Action::TestTone => self.start(Operation::Test),
-            Action::RefreshDevices => self.next_refresh = Instant::now(),
+            Action::RefreshDevices => self.devices.refresh_now(),
             Action::OpenSettings => self.open_settings(),
             Action::ToggleAutoOutput => {
                 self.settings.auto_output = !self.settings.auto_output;
@@ -620,8 +587,7 @@ impl App {
                     .set_follow_source_rate(self.settings.follow_rate);
             }
             Action::ToggleTakeover => {
-                self.settings.takeover = !self.options().uses_takeover();
-                self.settings.classic_xpc = true;
+                self.settings.takeover = !self.settings.takeover;
             }
             Action::SwitchInput => {
                 self.settings.input = match self.settings.input {
@@ -629,7 +595,6 @@ impl App {
                     Input::Tap => Input::Hal,
                 };
             }
-            Action::SwitchBackend => self.settings.classic_xpc = !self.settings.classic_xpc,
             Action::ManageHal => {
                 if let Err(error) = self.open_hal_manager() {
                     self.set_error(error.to_string());
@@ -858,14 +823,9 @@ impl App {
         let Some(device) = self.devices.selected().cloned() else {
             return Ok(());
         };
-        if !device.paired {
-            return Err(io::Error::other(
-                "Pair this device in Bluetooth settings first.",
-            ));
-        }
         let address = device.normalized_address();
-        if operation == Operation::Probe && matches!(options.backend, Backend::ClassicXpc { .. }) {
-            options.backend = Backend::ClassicXpc { takeover: false };
+        if operation == Operation::Probe {
+            options.takeover = false;
         }
         let worker = Worker::start(operation, &device.address, options)?;
         if operation == Operation::Probe {
@@ -874,7 +834,7 @@ impl App {
         if operation == Operation::Stream {
             self.trends = Trends::default();
         }
-        if options.uses_takeover() {
+        if options.takeover {
             self.preferences.remember_takeover(&address);
             self.last_takeover = Some(address);
         }
@@ -1067,7 +1027,7 @@ impl App {
                     self.trends.stop_stream();
                     self.active = None;
                     self.settings_editor = None;
-                    self.next_refresh = Instant::now();
+                    self.devices.refresh_now();
                     return;
                 }
                 Ok(None) => return,

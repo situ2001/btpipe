@@ -1,6 +1,10 @@
-mod client;
+mod owner;
 mod session;
 mod socket;
+mod spi;
+
+pub(crate) use owner::run_channel_owner;
+pub(crate) use spi::DeviceInventory;
 
 use super::REQUEST_TIMEOUT;
 use crate::stream_wake;
@@ -40,8 +44,8 @@ impl Role {
 }
 
 pub(super) struct Channel {
-    _session: Session,
     socket: PacketSocket,
+    _session: Session,
 }
 
 impl Channel {
@@ -52,7 +56,7 @@ impl Channel {
         timeout: Duration,
     ) -> io::Result<(Self, u16)> {
         role.check_stop()?;
-        let (session, fd, mtu) = client::open(address, psm, &role, timeout)?;
+        let (session, fd, mtu) = Session::open(address, psm, &role, timeout)?;
         socket::suppress_sigpipe(fd.as_fd())?;
         let channel = Self {
             _session: session,
@@ -90,7 +94,7 @@ impl Channel {
             // A second write would be forwarded as a different SDU.
             Ok(_) => Err(io::Error::new(
                 io::ErrorKind::WriteZero,
-                "partial Classic XPC signaling write",
+                "partial Classic signaling write",
             )),
             Err(error)
                 if matches!(
@@ -151,7 +155,7 @@ impl<'a> MediaWait<'a> {
         if remaining.is_zero() {
             return Err(io::Error::new(
                 io::ErrorKind::TimedOut,
-                "Classic XPC media socket is not writable",
+                "Classic media socket is not writable",
             ));
         }
         Ok((
@@ -228,7 +232,7 @@ impl PacketSocket {
         socket::configure_queue(self.stream.as_fd(), mtu).map_err(|error| {
             io::Error::new(
                 error.kind(),
-                format!("configure Classic XPC packet send queue: {error}"),
+                format!("configure Classic packet send queue: {error}"),
             )
         })
     }
@@ -245,7 +249,7 @@ impl PacketSocket {
                 tracing::trace!(
                     elapsed_us = started.elapsed().as_micros(),
                     ok = ready.is_ok(),
-                    "XPC media socket writable wait"
+                    "Classic media socket writable wait"
                 );
             }
             ready?;
@@ -262,7 +266,7 @@ impl PacketSocket {
         if (&self.stream).write(packet)? != packet.len() {
             return Err(io::Error::new(
                 io::ErrorKind::WriteZero,
-                "partial Classic XPC packet write",
+                "partial Classic packet write",
             ));
         }
         Ok(())
@@ -402,15 +406,10 @@ mod tests {
             role: Role::Avrcp(Arc::clone(&stopping)),
         };
         writer.configure(895)?;
-        let (sender, receiver) = std::sync::mpsc::channel();
-        assert!(sender.send(()).is_ok());
+        let (mut sender, receiver) = UnixStream::pair()?;
+        sender.write_all(&[0])?;
         stopping.store(true, Ordering::Release);
-        let opened = session::receive(
-            &receiver,
-            Instant::now() + REQUEST_TIMEOUT,
-            &writer.role,
-            "open",
-        );
+        let opened = session::receive(&receiver, &writer.role, Instant::now() + REQUEST_TIMEOUT);
         assert!(opened.is_err_and(|error| error.kind() == io::ErrorKind::Interrupted));
         assert!(
             writer

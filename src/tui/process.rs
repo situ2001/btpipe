@@ -1,7 +1,6 @@
 use super::protocol::Event;
 use crate::{
     audio::{capture::Input, encoder::ldac::BitrateMode, hal::OutputRoute},
-    bluetooth::Backend,
     playback::{self, StreamConfig},
 };
 use clap::ValueEnum;
@@ -22,18 +21,12 @@ pub(super) enum Operation {
 
 #[derive(Clone, Copy)]
 pub(super) struct Options {
-    pub(super) backend: Backend,
+    pub(super) takeover: bool,
     pub(super) input: Input,
     pub(super) stream: StreamConfig,
     pub(super) follow_rate: bool,
     pub(super) auto_output: bool,
     pub(super) reconnect: bool,
-}
-
-impl Options {
-    pub(super) fn uses_takeover(self) -> bool {
-        matches!(self.backend, Backend::ClassicXpc { takeover: true })
-    }
 }
 
 pub(super) enum Update {
@@ -57,11 +50,8 @@ impl Worker {
             Operation::Test => "test",
             Operation::Stream => "stream",
         });
-        if let Backend::ClassicXpc { takeover } = options.backend {
-            command.arg("--xpc");
-            if takeover {
-                command.arg("--takeover");
-            }
+        if options.takeover {
+            command.arg("--takeover");
         }
         if operation == Operation::Stream {
             command.arg("--input").arg(match options.input {

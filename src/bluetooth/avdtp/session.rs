@@ -1,10 +1,9 @@
 use super::{
     super::{
-        Backend, Device, REQUEST_TIMEOUT,
-        classic_xpc::{self, Role},
-        public::PublicChannel,
+        Device, REQUEST_TIMEOUT,
+        classic::{self, Role},
     },
-    signaling::{ClassicSignaling, PublicSocket, Signaling},
+    signaling::{ClassicSignaling, Signaling},
     stream::Media,
     wire::{
         ABORT, BAD_STATE, CLOSE, Configuration, DISCOVER, GET_ALL_CAPABILITIES, GET_CAPABILITIES,
@@ -44,21 +43,7 @@ impl std::error::Error for Rejection {}
 
 pub(crate) struct Session {
     state: State,
-    channel: Connection,
-}
-
-enum Connection {
-    Public(PublicSocket),
-    ClassicXpc(ClassicSignaling),
-}
-
-impl Connection {
-    fn signaling(&mut self) -> &mut dyn Signaling {
-        match self {
-            Self::Public(channel) => channel,
-            Self::ClassicXpc(channel) => channel,
-        }
-    }
+    channel: ClassicSignaling,
 }
 
 pub(super) struct State {
@@ -82,22 +67,12 @@ struct Endpoint {
 }
 
 impl Session {
-    pub(crate) fn connect(device: &Device, backend: Backend) -> io::Result<Self> {
-        let channel = match backend {
-            Backend::Public => PublicChannel::open(&device.address, AVDTP_PSM, true, LINK_WAIT)
-                .map(|(channel, mtu)| Connection::Public(PublicSocket::new(channel, mtu))),
-            Backend::ClassicXpc { takeover } => {
-                let address = device.classic_address()?;
-                classic_xpc::Channel::open(
-                    &address,
-                    AVDTP_PSM,
-                    Role::Signaling { takeover },
-                    LINK_WAIT,
-                )
-                .map(|(channel, mtu)| Connection::ClassicXpc(ClassicSignaling::new(channel, mtu)))
-            }
-        }
-        .map_err(|error| channel_error("signaling", &error))?;
+    pub(crate) fn connect(device: &Device, takeover: bool) -> io::Result<Self> {
+        let address = device.classic_address()?;
+        let (channel, mtu) =
+            classic::Channel::open(&address, AVDTP_PSM, Role::Signaling { takeover }, LINK_WAIT)
+                .map_err(|error| channel_error("signaling", &error))?;
+        let channel = ClassicSignaling::new(channel, mtu);
         Ok(Self {
             channel,
             state: State {
@@ -112,7 +87,7 @@ impl Session {
     }
 
     pub(crate) fn sinks(&mut self) -> io::Result<Vec<Sink>> {
-        let channel = self.channel.signaling();
+        let channel = &mut self.channel;
         let discovery = self.state.request(channel, DISCOVER, &[])?;
         discovered_sinks(&discovery)?
             .map(|(seid, busy)| {
@@ -133,7 +108,7 @@ impl Session {
         stream: impl FnOnce(&mut Media<'_>) -> io::Result<T>,
     ) -> io::Result<T> {
         let state = &mut self.state;
-        let signaling = self.channel.signaling();
+        let signaling = &mut self.channel;
         let config = Configuration {
             rate,
             channel_mode,
@@ -158,18 +133,11 @@ impl Session {
             return state.finish(signaling, Err(error));
         }
 
-        let media = match &mut self.channel {
-            Connection::Public(signal) => {
-                PublicChannel::open(&device.address, AVDTP_PSM, false, LINK_WAIT)
-                    .map(|(media, mtu)| Media::public(state, signal, media, mtu))
-                    .map_err(|error| channel_error("media", &error))
-            }
-            Connection::ClassicXpc(signal) => device.classic_address().and_then(|address| {
-                classic_xpc::Channel::open(&address, AVDTP_PSM, Role::Media, LINK_WAIT)
-                    .map(|(media, mtu)| Media::classic(state, signal, media, mtu))
-                    .map_err(|error| channel_error("media", &error))
-            }),
-        };
+        let media = device.classic_address().and_then(|address| {
+            classic::Channel::open(&address, AVDTP_PSM, Role::Media, LINK_WAIT)
+                .map(|(media, mtu)| Media::new(state, signaling, media, mtu))
+                .map_err(|error| channel_error("media", &error))
+        });
         match media {
             Ok(mut media) => {
                 let result = stream(&mut media);
@@ -177,7 +145,7 @@ impl Session {
                 // until the peer has replied to this request.
                 media.finish(result)
             }
-            Err(error) => state.finish(self.channel.signaling(), Err(error)),
+            Err(error) => state.finish(&mut self.channel, Err(error)),
         }
     }
 }

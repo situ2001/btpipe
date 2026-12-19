@@ -1,90 +1,38 @@
 use super::{
-    super::{
-        classic_xpc::{
-            self, MEDIA, MediaInterest, MediaReady, MediaWait, SIGNAL, WAKE, poll_live, poll_millis,
-        },
-        public::PublicChannel,
+    super::classic::{
+        self, MEDIA, MediaInterest, MediaReady, MediaWait, SIGNAL, WAKE, poll_live, poll_millis,
     },
     session::State,
-    signaling::{ClassicSignaling, PublicSocket, Signaling, packet_length},
+    signaling::ClassicSignaling,
 };
 use crate::stream_wake::{self, StreamWake};
-use std::{
-    io,
-    os::fd::BorrowedFd,
-    time::{Duration, Instant},
-};
+use std::{io, os::fd::BorrowedFd, time::Instant};
 use tracing::{Level, enabled, trace};
 
 pub(crate) struct Media<'a> {
     state: &'a mut State,
-    channels: Channels<'a>,
+    signal: &'a mut ClassicSignaling,
+    channel: classic::Channel,
     mtu: u16,
-}
-
-enum Channels<'a> {
-    Public {
-        signal: &'a mut PublicSocket,
-        media: PublicSocket,
-    },
-    ClassicXpc {
-        signal: &'a mut ClassicSignaling,
-        media: classic_xpc::Channel,
-    },
-}
-
-impl Channels<'_> {
-    fn signaling(&mut self) -> &mut dyn Signaling {
-        match self {
-            Self::Public { signal, .. } => *signal,
-            Self::ClassicXpc { signal, .. } => *signal,
-        }
-    }
 }
 
 #[derive(Clone, Copy)]
 pub(crate) enum InputWait {
     Ready,
-    Idle {
-        poll_interval: Duration,
-        deadline: Option<Instant>,
-    },
-}
-
-pub(crate) enum Submission {
-    Blocking(io::Result<()>),
-    Live {
-        sent: io::Result<bool>,
-        gate_missed: bool,
-    },
+    Idle { deadline: Option<Instant> },
 }
 
 impl<'a> Media<'a> {
-    pub(super) fn public(
-        state: &'a mut State,
-        signal: &'a mut PublicSocket,
-        media: PublicChannel,
-        mtu: u16,
-    ) -> Self {
-        Self {
-            state,
-            channels: Channels::Public {
-                signal,
-                media: PublicSocket::new(media, mtu),
-            },
-            mtu,
-        }
-    }
-
-    pub(super) fn classic(
+    pub(super) fn new(
         state: &'a mut State,
         signal: &'a mut ClassicSignaling,
-        media: classic_xpc::Channel,
+        media: classic::Channel,
         mtu: u16,
     ) -> Self {
         Self {
             state,
-            channels: Channels::ClassicXpc { signal, media },
+            signal,
+            channel: media,
             mtu,
         }
     }
@@ -94,15 +42,15 @@ impl<'a> Media<'a> {
     }
 
     pub(crate) fn resume(&mut self) -> io::Result<()> {
-        self.state.resume(self.channels.signaling())
+        self.state.resume(self.signal)
     }
 
     fn suspend(&mut self) -> io::Result<()> {
-        self.state.suspend(self.channels.signaling())
+        self.state.suspend(self.signal)
     }
 
     pub(super) fn finish<T>(&mut self, result: io::Result<T>) -> io::Result<T> {
-        self.state.finish(self.channels.signaling(), result)
+        self.state.finish(self.signal, result)
     }
 
     pub(crate) fn take_delay_report(&mut self) -> Option<u16> {
@@ -111,20 +59,22 @@ impl<'a> Media<'a> {
 
     pub(crate) fn drive<'media>(
         &'media mut self,
-        wake: Option<&'media StreamWake>,
+        wake: &'media StreamWake,
     ) -> io::Result<Driver<'media, 'a>> {
-        if wake.is_some()
-            && let Channels::ClassicXpc { media, .. } = &self.channels
-        {
-            media.enable_live_media()?;
-        }
+        self.channel.enable_live_media()?;
         Ok(Driver { media: self, wake })
     }
 }
 
+pub(crate) struct Submission {
+    pub(crate) started: Instant,
+    pub(crate) sent: io::Result<bool>,
+    pub(crate) gate_missed: bool,
+}
+
 pub(crate) struct Driver<'media, 'session> {
     media: &'media mut Media<'session>,
-    wake: Option<&'media StreamWake>,
+    wake: &'media StreamWake,
 }
 
 impl Driver<'_, '_> {
@@ -143,9 +93,7 @@ impl Driver<'_, '_> {
     }
 
     pub(crate) fn wait_until(&mut self, deadline: Instant) -> io::Result<()> {
-        self.media
-            .state
-            .wait_until(self.media.channels.signaling(), deadline)
+        self.media.state.wait_until(self.media.signal, deadline)
     }
 
     pub(crate) fn take_delay_report(&mut self) -> Option<u16> {
@@ -158,79 +106,37 @@ impl Driver<'_, '_> {
         wait: InputWait,
         after_signaling: impl FnOnce(Option<u16>),
     ) -> io::Result<bool> {
-        if let (Channels::ClassicXpc { signal, media }, Some(wake)) =
-            (&mut self.media.channels, self.wake)
-        {
-            let started = (matches!(wait, InputWait::Idle { .. }) && enabled!(Level::TRACE))
-                .then(Instant::now);
-            let wait = match wait {
-                InputWait::Ready => Wait::Check,
-                InputWait::Idle { deadline, .. } => Wait::Input(deadline, media.fd()),
-            };
-            let ready = turn(self.media.state, signal, wake, wait)?;
-            after_signaling(self.take_delay_report());
-            if let Some(started) = started {
-                trace!(elapsed_us = started.elapsed().as_micros(), "PCM event wait");
-            }
-            return Ok(!matches!(ready, MediaReady::Stop));
+        let started =
+            (matches!(wait, InputWait::Idle { .. }) && enabled!(Level::TRACE)).then(Instant::now);
+        let wait = match wait {
+            InputWait::Ready => Wait::Check,
+            InputWait::Idle { deadline, .. } => Wait::Input(deadline, self.media.channel.fd()),
+        };
+        let ready = turn(self.media.state, self.media.signal, self.wake, wait)?;
+        after_signaling(self.take_delay_report());
+        if let Some(started) = started {
+            trace!(elapsed_us = started.elapsed().as_micros(), "PCM event wait");
         }
-
-        if let InputWait::Idle {
-            poll_interval,
-            deadline,
-        } = wait
-        {
-            // IOBluetooth delivers its callbacks through the main run loop.
-            let started = enabled!(Level::TRACE).then(Instant::now);
-            let now = Instant::now();
-            let poll_interval = deadline.map_or(poll_interval, |at| {
-                poll_interval.min(at.saturating_duration_since(now))
-            });
-            let result = self.wait_until(now + poll_interval);
-            if let Some(started) = started {
-                trace!(
-                    requested_us = poll_interval.as_micros(),
-                    elapsed_us = started.elapsed().as_micros(),
-                    ok = result.is_ok(),
-                    "PCM poll wait"
-                );
-            }
-            result?;
-            if let Channels::Public { media, .. } = &self.media.channels {
-                media.check_open()?;
-            }
-            after_signaling(self.take_delay_report());
-        }
-        Ok(!stream_wake::stopping())
+        Ok(!matches!(ready, MediaReady::Stop))
     }
 
-    /// Keep the encoder's packet borrowed while Classic XPC waits for an empty
-    /// media queue and services signaling and stop requests.
-    pub(crate) fn submit(&mut self, packet: &[u8]) -> (Instant, Submission) {
+    /// Exclude a peer-initiated SUSPEND and subsequent START from ABR timing.
+    pub(crate) fn submit(&mut self, packet: &[u8]) -> Submission {
         let mut started = Instant::now();
-        let submission = match (&mut self.media.channels, self.wake) {
-            (Channels::Public { media, .. }, _) => Submission::Blocking(media.send(packet)),
-            (Channels::ClassicXpc { media, .. }, None) => Submission::Blocking(
-                packet_length(packet, self.media.mtu).and_then(|_| media.send(packet)),
-            ),
-            (Channels::ClassicXpc { signal, media }, Some(wake)) => {
-                let submission = media.send_live(packet, |wait| {
-                    let ready = turn(self.media.state, signal, wake, Wait::Media(wait))?;
-                    // A peer SUSPEND can arrive together with media writability.
-                    // Keep this packet and exclude START latency from ABR.
-                    if self.media.state.is_suspended() {
-                        self.media.state.resume(*signal)?;
-                        started = Instant::now();
-                    }
-                    Ok(ready)
-                });
-                Submission::Live {
-                    sent: submission.sent,
-                    gate_missed: submission.gate_missed,
-                }
+        let media = &mut *self.media;
+        let submission = media.channel.send_live(packet, |wait| {
+            let ready = turn(media.state, media.signal, self.wake, Wait::Media(wait))?;
+            if media.state.is_suspended() {
+                media.state.resume(media.signal)?;
+                started = Instant::now();
             }
-        };
-        (started, submission)
+            Ok(ready)
+        });
+        Submission {
+            started,
+            sent: submission.sent,
+            gate_missed: submission.gate_missed,
+        }
     }
 }
 
@@ -303,7 +209,7 @@ fn turn(
 )]
 mod tests {
     use super::*;
-    use std::{io::Write, os::fd::AsFd, os::unix::net::UnixStream};
+    use std::{io::Write, os::fd::AsFd, os::unix::net::UnixStream, time::Duration};
 
     #[test]
     fn buffered_commands_do_not_sleep_waiting_for_pcm() {

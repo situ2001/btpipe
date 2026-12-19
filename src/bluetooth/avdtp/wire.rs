@@ -241,7 +241,7 @@ pub(super) fn parse_delay_report(signal: u8, body: &[u8]) -> Option<u16> {
         .then(|| u16::from_be_bytes([body[1], body[2]]))
 }
 
-/// Frame fixed-length signals in the Classic XPC byte stream. The single-packet
+/// Frame fixed-length signals in the Classic byte stream. The single-packet
 /// AVDTP format has no general length field. For variable-length signals the
 /// prototype relies on the daemon delivering one such signal per read batch.
 pub(super) fn stream_packet_len(bytes: &[u8]) -> io::Result<Option<usize>> {
@@ -250,7 +250,7 @@ pub(super) fn stream_packet_len(bytes: &[u8]) -> io::Result<Option<usize>> {
     };
     if header & 0x0c != 0 {
         return Err(io::Error::other(
-            "fragmented signaling is not supported by Classic XPC",
+            "fragmented signaling is not supported by Classic",
         ));
     }
     let signal = signal & 0x3f;
@@ -272,7 +272,7 @@ pub(super) fn stream_packet_len(bytes: &[u8]) -> io::Result<Option<usize>> {
         (2, DISCOVER | GET_CAPABILITIES | GET_ALL_CAPABILITIES | GET_CONFIGURATION) => bytes.len(),
         _ => {
             return Err(io::Error::other(format!(
-                "unsupported Classic XPC signaling frame {signal:#04x}"
+                "unsupported Classic signaling frame {signal:#04x}"
             )));
         }
     };
@@ -288,7 +288,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn xpc_set_configuration_command_reaches_the_reject_handler() {
+    fn stream_set_configuration_command_reaches_the_reject_handler() {
         let mut command = vec![0x70, SET_CONFIGURATION, LOCAL_SEID, 8];
         command.extend(codec_config(FREQ_48000, STEREO));
         assert_eq!(stream_packet_len(&command[..3]).unwrap(), None);

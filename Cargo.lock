@@ -129,9 +129,9 @@ dependencies = [
  "objc2",
  "objc2-core-audio",
  "objc2-foundation",
- "objc2-io-bluetooth",
  "ratatui",
  "rtrb",
+ "rustix",
  "serde",
  "serde_json",
  "tempfile",
@@ -715,7 +715,6 @@ version = "0.3.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2a180dd8642fa45cdb7dd721cd4c11b1cadd4929ce112ebd8b9f5803cc79d536"
 dependencies = [
- "bitflags",
  "dispatch2",
  "objc2",
 ]
@@ -734,17 +733,6 @@ checksum = "e3e0adef53c21f888deb4fa59fc59f7eb17404926ee8a6f59f5df0fd7f9f3272"
 dependencies = [
  "bitflags",
  "objc2",
-]
-
-[[package]]
-name = "objc2-io-bluetooth"
-version = "0.3.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "558b52e7b77f6a68e1e2cc700ff2266779ede47bacb260a33d363b9a623cc761"
-dependencies = [
- "objc2",
- "objc2-core-foundation",
- "objc2-foundation",
 ]
 
 [[package]]

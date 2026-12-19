@@ -11,7 +11,7 @@ use super::{
     bindings::{Action, Context},
     process::Operation,
 };
-use crate::{audio::capture::Input, bluetooth::Backend, keyboards::Registry};
+use crate::{audio::capture::Input, keyboards::Registry};
 use ratatui::{
     Frame,
     layout::{Constraint, Layout, Rect},
@@ -94,16 +94,8 @@ fn render_header(frame: &mut Frame, area: Rect, app: &App, context: Context) {
             Input::Hal => "HAL",
             Input::Tap => "Process Tap",
         };
-        let (backend, takeover) = match options.backend {
-            Backend::Public => ("Public", false),
-            Backend::ClassicXpc { takeover } => ("Classic XPC", takeover),
-        };
-        let mut spans = vec![
-            Span::raw(input).fg(Color::Gray),
-            Span::raw(" · ").dark_gray(),
-            Span::raw(backend).fg(Color::Gray),
-        ];
-        if takeover {
+        let mut spans = vec![Span::raw(input).fg(Color::Gray)];
+        if options.takeover {
             spans.extend([
                 Span::raw(" · ").dark_gray(),
                 Span::raw("Takeover").fg(ACCENT),

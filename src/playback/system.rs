@@ -8,7 +8,7 @@ use super::{
 };
 use crate::{
     audio::capture::{CaptureOptions, Input, SystemAudio},
-    bluetooth::{Backend, avdtp::transport_failed},
+    bluetooth::avdtp::transport_failed,
     stream_wake::{self, StreamWake},
 };
 use std::{
@@ -20,7 +20,7 @@ use tracing::warn;
 
 pub(crate) fn stream_system_audio(
     query: &str,
-    backend: Backend,
+    takeover: bool,
     input: Input,
     options: StreamOptions,
     controls: &Receiver<StreamConfig>,
@@ -28,21 +28,11 @@ pub(crate) fn stream_system_audio(
 ) -> io::Result<()> {
     input.preflight()?;
     raise_stream_thread_priority()?;
-    let wake = stream_wake::watch_stop(matches!(backend, Backend::ClassicXpc { .. }))?;
+    let wake = stream_wake::watch_stop()?;
     recover(
         options,
         report,
-        |state, report| {
-            stream(
-                query,
-                backend,
-                input,
-                state,
-                controls,
-                wake.as_ref(),
-                report,
-            )
-        },
+        |state, report| stream(query, takeover, input, state, controls, &wake, report),
         wait_for_retry,
     )
     .or_else(super::finish_on_stop)
@@ -116,15 +106,15 @@ fn wait_for_retry(delay: Duration) -> io::Result<()> {
 
 fn stream(
     query: &str,
-    backend: Backend,
+    takeover: bool,
     input: Input,
     state: &mut StreamState,
     controls: &Receiver<StreamConfig>,
-    wake: Option<&StreamWake>,
+    wake: &StreamWake,
     report: &mut dyn FnMut(Event),
 ) -> io::Result<()> {
     let options = &mut state.options;
-    let mut link = PlaybackLink::connect(query, backend, report)?;
+    let mut link = PlaybackLink::connect(query, takeover, report)?;
     let rates = link.available_rates();
     let modes = link.available_channel_modes();
     report(Event::AvailableRates(rates.clone()));
@@ -166,13 +156,10 @@ fn stream(
                 };
                 if starting_capture {
                     let sync_hal_volume = matches!(input, Input::Hal);
-                    if wake.is_some() {
-                        remote = RemoteControl::start(device, sync_hal_volume)
-                            .map_err(
-                                |error| warn!(%error, "Could not start Bluetooth AVRCP worker"),
-                            )
-                            .ok();
-                    }
+
+                    remote = RemoteControl::start(device, sync_hal_volume)
+                        .map_err(|error| warn!(%error, "Could not start Bluetooth AVRCP worker"))
+                        .ok();
                     if sync_hal_volume && remote.is_none() {
                         report(Event::VolumeChanged(VolumeState::Software));
                     }
