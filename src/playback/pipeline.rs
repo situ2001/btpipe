@@ -126,6 +126,10 @@ impl<'a> Output<'a> {
         }
     }
 
+    pub(super) fn config(&self) -> StreamConfig {
+        self.config
+    }
+
     pub(super) fn run(
         &mut self,
         media: &mut Media<'_>,
@@ -133,13 +137,13 @@ impl<'a> Output<'a> {
         mut delay: DelayReport,
         wake: Option<&StreamWake>,
         inputs: &StreamInputs<'_>,
-    ) -> io::Result<(Option<StreamConfig>, Duration)> {
+    ) -> io::Result<Option<StreamConfig>> {
         self.flush_volume_state(inputs.remote);
         let result = media
             .drive(wake)
             .and_then(|mut driver| self.stream(&mut driver, capture, &mut delay, inputs));
         self.flush_trends();
-        Ok((result?, self.sent_duration()))
+        result
     }
 
     fn stream(
@@ -171,8 +175,11 @@ impl<'a> Output<'a> {
 
             let block = capture.read_block()?;
             let has_block = block.is_some();
+            if block.as_ref().is_some_and(|block| block.discontinuity) {
+                self.dsp.discontinuity();
+            }
             if let Some(block) = block
-                && let Some(packet) = self.submit(driver, block)?
+                && let Some(packet) = self.submit(driver, block.samples)?
             {
                 if packet.serviced_signaling {
                     delay.flush(driver.take_delay_report(), Some(capture), self.report);
@@ -273,6 +280,8 @@ impl<'a> Output<'a> {
         self.encoder.set_quality(next.bit_depth, next.bitrate)?;
         if next.crossfeed != self.config.crossfeed {
             self.dsp = DspProcessor::new(self.config.sample_rate, next.crossfeed);
+        } else if next.bit_depth != self.config.bit_depth {
+            self.dsp.discontinuity();
         }
         self.config = next;
         Ok(())
@@ -409,6 +418,7 @@ impl<'a> Output<'a> {
     }
 
     fn silence_meter(&mut self) {
+        self.dsp.discontinuity();
         if let Some(meter) = &mut self.meter {
             meter.reset();
         }
@@ -478,6 +488,7 @@ mod tests {
         audio::{
             dsp::CrossfeedMode,
             encoder::ldac::{BitDepth, Bitrate, BitrateMode},
+            pcm::SAMPLES_PER_BLOCK,
         },
         playback::telemetry::FLOOR_DB,
     };
@@ -653,6 +664,51 @@ mod tests {
             assert!(sender.send(next).is_ok());
             assert_eq!(output.apply_controls(&inputs), Some(next));
         }
+        Ok(())
+    }
+
+    #[test]
+    fn only_discontinuous_live_changes_restart_the_fade_even_without_telemetry() -> io::Result<()> {
+        let mut config = StreamConfig::default();
+        let encoder = StreamEncoder::new(
+            895,
+            config.sample_rate,
+            config.channel_mode,
+            config.bit_depth,
+            config.bitrate,
+        )?;
+        let mut report = |_| {};
+        let mut output = Output::new(config, encoder, &mut report, Duration::ZERO, false, None);
+        let check_fade = |output: &mut Output<'_>| {
+            let mut block = [0.5; SAMPLES_PER_BLOCK];
+            output.process_pcm(&mut block);
+            assert_eq!(block[0], 0.0);
+            assert!(block[SAMPLES_PER_BLOCK - 1] > 0.0);
+            block.fill(0.5);
+            output.process_pcm(&mut block);
+            assert_eq!(block[SAMPLES_PER_BLOCK - 1], 0.5);
+        };
+        check_fade(&mut output);
+        config.bitrate = BitrateMode::Fixed(Bitrate::SQ);
+        output.set_encoder_settings(config)?;
+        let mut block = [0.5; SAMPLES_PER_BLOCK];
+        output.process_pcm(&mut block);
+        assert_eq!(block, [0.5; SAMPLES_PER_BLOCK]);
+
+        config.bit_depth = BitDepth::S24;
+        output.set_encoder_settings(config)?;
+        check_fade(&mut output);
+        for mode in [CrossfeedMode::Bs2b, CrossfeedMode::Off] {
+            config.crossfeed = mode;
+            output.set_encoder_settings(config)?;
+            check_fade(&mut output);
+        }
+        let now = Instant::now();
+        output.activity = Activity::Sending(now - WAIT_AFTER);
+        assert!(output
+            .input_idle_deadline(Input::Hal, now, || Ok(false))?
+            .is_some());
+        check_fade(&mut output);
         Ok(())
     }
 }

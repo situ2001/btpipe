@@ -96,6 +96,7 @@ fn active_badge(active: &Active) -> Span<'static> {
         Phase::Sending => Span::raw("● Streaming").fg(Color::Green),
         Phase::WaitingForAudio(_) => Span::raw("● Waiting for audio").fg(Color::Yellow),
         Phase::Suspended => Span::raw("● Suspended").fg(Color::Yellow),
+        Phase::Reconnecting(_) => Span::raw("● Reconnecting…").fg(Color::Yellow),
         Phase::Stopping => Span::raw("● Stopping").fg(Color::Yellow),
         _ => Span::raw("● Connecting").fg(ACCENT),
     }

@@ -78,7 +78,7 @@ impl HalCapture {
         if !discontinuity {
             return Ok((frames, fetched));
         }
-        buffer.clear();
+        buffer.mark_discontinuity();
         let (frames, next_fetched, _) = self.read_frames(buffer.remaining())?;
         Ok((frames, combine_fetched(fetched, next_fetched)))
     }

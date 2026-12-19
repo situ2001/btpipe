@@ -27,6 +27,7 @@ pub(super) struct Options {
     pub(super) stream: StreamConfig,
     pub(super) follow_rate: bool,
     pub(super) auto_output: bool,
+    pub(super) reconnect: bool,
 }
 
 impl Options {
@@ -95,6 +96,9 @@ impl Worker {
             if options.follow_rate {
                 command.arg("--follow-rate");
             }
+            if options.reconnect {
+                command.arg("--reconnect");
+            }
         }
         let mut child = command
             .arg("--")
@@ -144,6 +148,12 @@ impl Worker {
         match self.events.try_recv() {
             Ok(event) => {
                 let event = event?;
+                // Restore default output while waiting for a disconnected headset.
+                if matches!(event, Event::Playback(playback::Event::Reconnecting { .. }))
+                    && self.output_route.take().is_some()
+                {
+                    self.route_on_capture = true;
+                }
                 // CaptureReady repeats on reconfiguration. Never override a later manual switch.
                 if matches!(event, Event::Playback(playback::Event::CaptureReady { .. }))
                     && std::mem::take(&mut self.route_on_capture)

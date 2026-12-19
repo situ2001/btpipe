@@ -58,6 +58,11 @@ pub(super) fn render(frame: &mut Frame, area: Rect, app: &App) {
             Span::raw(terminal_text(&device.address)).dark_gray(),
         ]);
         lines.push(Line::from(status));
+        if let Some(active) = &app.active
+            && let Phase::Reconnecting(reason) = &active.phase
+        {
+            lines.push(Line::from(terminal_text(reason)).fg(Color::Gray));
+        }
     } else {
         lines.push(Line::from(status_badge(app.active.as_ref())));
     }
@@ -171,8 +176,9 @@ fn status_badge(active: Option<&Active>) -> Span<'static> {
     let Some(active) = active else {
         return Span::raw("○ Idle").fg(Color::DarkGray);
     };
-    let (label, color) = match (active.operation, active.phase) {
+    let (label, color) = match (active.operation, &active.phase) {
         (Operation::Probe, _) => ("● Probing LDAC", ACCENT),
+        (_, Phase::Reconnecting(_)) => ("● Reconnecting…", Color::Yellow),
         (_, Phase::Connecting) => ("● Connecting", ACCENT),
         (_, Phase::Negotiating) => ("● Negotiating LDAC", ACCENT),
         (_, Phase::Configured) => ("● Opening audio", ACCENT),

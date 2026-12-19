@@ -7,6 +7,7 @@ const SUITE: &str = "dev.btpipe.tui";
 const LAST_TAKEOVER: &str = "lastTakeoverAddress";
 const DEVICE_PROFILES: &str = "deviceProfiles";
 const FOLLOW_SOURCE_RATE: &str = "followSourceRate";
+const AUTO_RECONNECT: &str = "autoReconnect";
 const AUTO_OUTPUT_ROUTE: &str = "autoOutputRoute";
 
 pub(super) struct Preferences(objc2::rc::Retained<NSUserDefaults>);
@@ -62,17 +63,33 @@ impl Preferences {
     }
 
     pub(super) fn auto_output(&self) -> bool {
-        self.0
-            .stringForKey(&NSString::from_str(AUTO_OUTPUT_ROUTE))
-            .is_none_or(|value| value.to_string() != "off")
+        self.enabled_by_default(AUTO_OUTPUT_ROUTE)
     }
 
     pub(super) fn set_auto_output(&self, enabled: bool) {
+        self.set_toggle(AUTO_OUTPUT_ROUTE, enabled);
+    }
+
+    pub(super) fn auto_reconnect(&self) -> bool {
+        self.enabled_by_default(AUTO_RECONNECT)
+    }
+
+    pub(super) fn set_auto_reconnect(&self, enabled: bool) {
+        self.set_toggle(AUTO_RECONNECT, enabled);
+    }
+
+    fn enabled_by_default(&self, key: &str) -> bool {
+        self.0
+            .stringForKey(&NSString::from_str(key))
+            .is_none_or(|value| value.to_string() != "off")
+    }
+
+    fn set_toggle(&self, key: &str, enabled: bool) {
         let value = NSString::from_str(if enabled { "on" } else { "off" });
         // SAFETY: NSString is a supported property-list value for user preferences.
         unsafe {
             self.0
-                .setObject_forKey(Some(&value), &NSString::from_str(AUTO_OUTPUT_ROUTE))
+                .setObject_forKey(Some(&value), &NSString::from_str(key))
         };
     }
 }

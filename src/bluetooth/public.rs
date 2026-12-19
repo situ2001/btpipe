@@ -24,6 +24,9 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[link(name = "CoreBluetooth", kind = "framework")]
+unsafe extern "C" {}
+
 pub(crate) fn paired_devices() -> io::Result<Vec<Device>> {
     devices(false)
 }
@@ -34,8 +37,21 @@ pub(crate) fn device_inventory() -> io::Result<Vec<Device>> {
 
 fn devices(include_connected: bool) -> io::Result<Vec<Device>> {
     autoreleasepool(|_| {
-        let controller_error =
-            || io::Error::other("IOBluetooth did not expose a Bluetooth controller");
+        // SAFETY: +[CBManager authorization] returns CBManagerAuthorization (NSInteger).
+        let authorization: isize = unsafe { msg_send![objc2::class!(CBManager), authorization] };
+        if matches!(authorization, 1 | 2) {
+            // Restricted or Denied
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "Allow Bluetooth access in System Settings → Privacy & Security",
+            ));
+        }
+        let controller_error = || {
+            io::Error::new(
+                io::ErrorKind::NotConnected,
+                "IOBluetooth did not expose a Bluetooth controller",
+            )
+        };
         // SAFETY: The CLI calls IOBluetooth on the main thread. These queries
         // neither retain Rust data nor change the controller or paired devices.
         unsafe {
@@ -59,7 +75,10 @@ fn devices(include_connected: bool) -> io::Result<Vec<Device>> {
                 controller.powerState()
             };
             if power_state == BluetoothHCIPowerState::OFF {
-                return Err(io::Error::other("Bluetooth is powered off"));
+                return Err(io::Error::new(
+                    io::ErrorKind::NotConnected,
+                    "Bluetooth is powered off",
+                ));
             }
 
             let mut inventory: Vec<_> = IOBluetoothDevice::pairedDevices()
@@ -103,15 +122,54 @@ unsafe fn describe_device(device: &IOBluetoothDevice, paired: bool) -> Option<De
     })
 }
 
-pub(super) fn connect_paired_device(address: &str) -> io::Result<()> {
-    autoreleasepool(|_| {
-        let device = paired_io_device(address)?;
-        // SAFETY: The paired device is retained and the CLI runs IOBluetooth on the main thread.
-        let status = unsafe { device.openConnection() };
-        if status as u32 == kIOBluetoothConnectionAlreadyExists {
-            return Ok(());
+define_class!(
+    // SAFETY: The target and its completion callback run on the main thread.
+    #[unsafe(super(NSObject))]
+    #[thread_kind = MainThreadOnly]
+    #[ivars = Cell<Option<i32>>]
+    struct ConnectionTarget;
+
+    impl ConnectionTarget {
+        // SAFETY: Matches IOBluetoothDeviceAsyncCallbacks' completion selector and ABI.
+        #[unsafe(method(connectionComplete:status:))]
+        fn connectionComplete_status(&self, _: Option<&IOBluetoothDevice>, status: i32) {
+            self.ivars().set(Some(status));
         }
-        check_status("connect paired Bluetooth device", status)
+    }
+);
+
+pub(super) fn connect_paired_device(address: &str) -> io::Result<()> {
+    // Only one baseband request runs at a time. Keep the target alive if a
+    // stop signal interrupts the wait before IOBluetooth delivers completion.
+    thread_local! {
+        static TARGET: Retained<ConnectionTarget> = {
+            let thread = MainThreadMarker::new()
+                .unwrap_or_else(|| panic!("IOBluetooth requires the main thread"));
+            let allocated = ConnectionTarget::alloc(thread).set_ivars(Cell::new(None));
+            // SAFETY: The newly allocated target has initialized Rust ivars.
+            unsafe { msg_send![super(allocated), init] }
+        };
+    }
+    autoreleasepool(|_| {
+        TARGET.with(|target| {
+            let device = paired_io_device(address)?;
+            target.ivars().set(None);
+            // SAFETY: The main-thread target implements connectionComplete:status:.
+            let status = unsafe { device.openConnection_(Some(target)) };
+            if status as u32 == kIOBluetoothConnectionAlreadyExists {
+                return Ok(());
+            }
+            check_status("connect paired Bluetooth device", status)?;
+            loop {
+                crate::stream_wake::check_stop()?;
+                if let Some(status) = target.ivars().get() {
+                    return check_status("connect paired Bluetooth device", status);
+                }
+                crate::run_loop::wait_until(
+                    Instant::now() + crate::stream_wake::STOP_CHECK_INTERVAL,
+                );
+            }
+        })
     })
 }
 
@@ -252,11 +310,16 @@ impl PublicChannel {
         self.0.ivars().channel.borrow().clone()
     }
 
+    pub(super) fn check_open(&self) -> io::Result<()> {
+        if self.0.ivars().closed.get() {
+            return Err(channel_closed());
+        }
+        Ok(())
+    }
+
     pub(super) fn send(&self, packet: &[u8], length: u16) -> io::Result<()> {
         autoreleasepool(|_| {
-            if self.0.ivars().closed.get() {
-                return Err(channel_closed());
-            }
+            self.check_open()?;
             let channel = self.channel().ok_or_else(channel_closed)?;
             // SAFETY: Channel::send validates length against the slice and MTU.
             // IOBluetooth reads the packet synchronously.
@@ -333,9 +396,17 @@ fn check_status(operation: &str, status: i32) -> io::Result<()> {
     if status == 0 {
         Ok(())
     } else {
-        Err(io::Error::other(format!(
-            "{operation}: IOReturn {:#010x}",
-            status as u32
-        )))
+        let kind = match status as u32 {
+            // kIOReturnNotPrivileged and kIOReturnNotPermitted (IOKit/IOReturn.h).
+            0xe000_02c1 | 0xe000_02e2 => io::ErrorKind::PermissionDenied,
+            // kIOReturnBadArgument and kIOReturnUnsupported are permanent.
+            0xe000_02c2 => io::ErrorKind::InvalidInput,
+            0xe000_02c7 => io::ErrorKind::Unsupported,
+            _ => io::ErrorKind::NotConnected,
+        };
+        Err(io::Error::new(
+            kind,
+            format!("{operation}: IOReturn {:#010x}", status as u32),
+        ))
     }
 }

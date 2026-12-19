@@ -50,6 +50,10 @@ impl Crossfeed {
         }
     }
 
+    pub(super) fn reset(&mut self) {
+        self.lp_difference = 0.0;
+    }
+
     pub(super) fn process(&mut self, frame: [f32; 2]) -> [f32; 2] {
         let [left, right] = frame.map(|sample| {
             if sample.is_finite() {

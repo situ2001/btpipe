@@ -28,6 +28,7 @@ unsafe extern "C" {
     fn xpc_session_cancel(session: Raw);
     fn xpc_session_send_message(session: Raw, message: Raw) -> Raw;
     fn xpc_session_send_message_with_reply_async(session: Raw, message: Raw, reply: &Reply);
+    fn xpc_rich_error_can_retry(error: Raw) -> bool;
     fn xpc_rich_error_copy_description(error: Raw) -> *mut c_char;
 
     fn xpc_release(object: Raw);
@@ -177,9 +178,19 @@ fn take_error(raw: Raw, operation: &str) -> io::Error {
 fn rich_error(raw: Raw, operation: &str) -> io::Error {
     // SAFETY: The caller holds the rich error for this call. The returned
     // description belongs to us and is released with free.
-    let description = unsafe { xpc_rich_error_copy_description(raw) };
+    let (retryable, description) = unsafe {
+        (
+            xpc_rich_error_can_retry(raw),
+            xpc_rich_error_copy_description(raw),
+        )
+    };
+    let kind = if retryable {
+        io::ErrorKind::ConnectionReset
+    } else {
+        io::ErrorKind::Other
+    };
     if description.is_null() {
-        return io::Error::other(operation.to_owned());
+        return io::Error::new(kind, operation.to_owned());
     }
     // SAFETY: The non-null description is a NUL-terminated allocation.
     let detail = unsafe {
@@ -187,7 +198,7 @@ fn rich_error(raw: Raw, operation: &str) -> io::Error {
         libc::free(description.cast());
         detail
     };
-    io::Error::other(format!("{operation}: {detail}"))
+    io::Error::new(kind, format!("{operation}: {detail}"))
 }
 
 pub(super) struct Dictionary(OwnedObject);

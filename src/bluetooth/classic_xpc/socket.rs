@@ -68,13 +68,27 @@ pub(in crate::bluetooth) const WAKE: u8 = 1;
 pub(in crate::bluetooth) const SIGNAL: u8 = 2;
 pub(in crate::bluetooth) const MEDIA: u8 = 4;
 
+#[derive(Clone, Copy)]
+pub(in crate::bluetooth) enum MediaInterest<'a> {
+    Skip,
+    Idle(BorrowedFd<'a>),
+    Writable(BorrowedFd<'a>),
+}
+
 pub(in crate::bluetooth) fn poll_live(
     wake: BorrowedFd<'_>,
     signal: BorrowedFd<'_>,
     writing: bool,
-    media: Option<BorrowedFd<'_>>,
+    media: MediaInterest<'_>,
     timeout: c_int,
 ) -> io::Result<u8> {
+    let (media_fd, media_events) = match media {
+        MediaInterest::Skip => (-1, 0),
+        // Tap can sleep indefinitely between blocks. Watch for a disconnect
+        // without waking every time the send queue is empty.
+        MediaInterest::Idle(fd) => (fd.as_raw_fd(), libc::POLLHUP),
+        MediaInterest::Writable(fd) => (fd.as_raw_fd(), libc::POLLOUT),
+    };
     let mut descriptors = [
         pollfd {
             fd: wake.as_raw_fd(),
@@ -87,8 +101,8 @@ pub(in crate::bluetooth) fn poll_live(
             revents: 0,
         },
         pollfd {
-            fd: media.map_or(-1, |fd| fd.as_raw_fd()),
-            events: libc::POLLOUT,
+            fd: media_fd,
+            events: media_events,
             revents: 0,
         },
     ];

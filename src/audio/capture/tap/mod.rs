@@ -127,7 +127,7 @@ impl ProcessTap {
 
     pub(super) fn read(&mut self, buffer: &mut BlockBuffer) -> Result<u32, OSStatus> {
         if self.prepare()? {
-            buffer.clear();
+            buffer.mark_discontinuity();
         }
         let stereo = buffer.remaining();
         match &mut self.converter {

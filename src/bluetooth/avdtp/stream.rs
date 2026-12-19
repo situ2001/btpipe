@@ -1,6 +1,8 @@
 use super::{
     super::{
-        classic_xpc::{self, MEDIA, MediaReady, MediaWait, SIGNAL, WAKE, poll_live, poll_millis},
+        classic_xpc::{
+            self, MEDIA, MediaInterest, MediaReady, MediaWait, SIGNAL, WAKE, poll_live, poll_millis,
+        },
         public::PublicChannel,
     },
     session::State,
@@ -156,14 +158,14 @@ impl Driver<'_, '_> {
         wait: InputWait,
         after_signaling: impl FnOnce(Option<u16>),
     ) -> io::Result<bool> {
-        if let (Channels::ClassicXpc { signal, .. }, Some(wake)) =
+        if let (Channels::ClassicXpc { signal, media }, Some(wake)) =
             (&mut self.media.channels, self.wake)
         {
             let started = (matches!(wait, InputWait::Idle { .. }) && enabled!(Level::TRACE))
                 .then(Instant::now);
             let wait = match wait {
                 InputWait::Ready => Wait::Check,
-                InputWait::Idle { deadline, .. } => Wait::Input(deadline),
+                InputWait::Idle { deadline, .. } => Wait::Input(deadline, media.fd()),
             };
             let ready = turn(self.media.state, signal, wake, wait)?;
             after_signaling(self.take_delay_report());
@@ -194,6 +196,9 @@ impl Driver<'_, '_> {
                 );
             }
             result?;
+            if let Channels::Public { media, .. } = &self.media.channels {
+                media.check_open()?;
+            }
             after_signaling(self.take_delay_report());
         }
         Ok(!stream_wake::stopping())
@@ -232,22 +237,22 @@ impl Driver<'_, '_> {
 #[derive(Clone, Copy)]
 enum Wait<'a> {
     Check,
-    Input(Option<Instant>),
+    Input(Option<Instant>, BorrowedFd<'a>),
     Media(MediaWait<'a>),
 }
 
 impl<'a> Wait<'a> {
-    fn poll_interest(self, buffered_signal: bool) -> io::Result<(Option<BorrowedFd<'a>>, i32)> {
+    fn poll_interest(self, buffered_signal: bool) -> io::Result<(MediaInterest<'a>, i32)> {
         let (media, timeout) = match self {
-            Self::Check => (None, 0),
-            Self::Input(None) => (None, -1),
-            Self::Input(Some(deadline)) => (
-                None,
+            Self::Check => (MediaInterest::Skip, 0),
+            Self::Input(None, fd) => (MediaInterest::Idle(fd), -1),
+            Self::Input(Some(deadline), fd) => (
+                MediaInterest::Idle(fd),
                 poll_millis(deadline.saturating_duration_since(Instant::now())),
             ),
             Self::Media(media) => {
                 let (fd, timeout) = media.poll_interest()?;
-                (Some(fd), timeout)
+                (MediaInterest::Writable(fd), timeout)
             }
         };
         Ok((media, if buffered_signal { 0 } else { timeout }))
@@ -302,7 +307,14 @@ mod tests {
 
     #[test]
     fn buffered_commands_do_not_sleep_waiting_for_pcm() {
-        assert_eq!(Wait::Input(None).poll_interest(true).unwrap().1, 0);
+        let (media, _peer) = UnixStream::pair().unwrap();
+        assert_eq!(
+            Wait::Input(None, media.as_fd())
+                .poll_interest(true)
+                .unwrap()
+                .1,
+            0
+        );
     }
 
     #[test]
@@ -310,14 +322,15 @@ mod tests {
         let (wake, mut notify) = io::pipe().unwrap();
         let (signal, mut peer) = UnixStream::pair().unwrap();
 
+        let (media, sink) = UnixStream::pair().unwrap();
         let deadline = Instant::now() + Duration::from_millis(10);
-        let wait = Wait::Input(Some(deadline));
+        let wait = Wait::Input(Some(deadline), media.as_fd());
         assert_eq!(
             poll_live(
                 wake.as_fd(),
                 signal.as_fd(),
                 false,
-                None,
+                MediaInterest::Idle(media.as_fd()),
                 wait.poll_interest(false).unwrap().1
             )
             .unwrap(),
@@ -325,7 +338,7 @@ mod tests {
         );
         assert_eq!(wait.poll_interest(false).unwrap().1, 0);
 
-        let future = Wait::Input(Some(Instant::now() + Duration::from_secs(1)));
+        let future = Wait::Input(Some(Instant::now() + Duration::from_secs(1)), media.as_fd());
         peer.write_all(b"C").unwrap();
         notify.write_all(b"S").unwrap();
         assert_eq!(
@@ -333,11 +346,19 @@ mod tests {
                 wake.as_fd(),
                 signal.as_fd(),
                 false,
-                None,
+                MediaInterest::Idle(media.as_fd()),
                 future.poll_interest(false).unwrap().1
             )
             .unwrap(),
             WAKE | SIGNAL
+        );
+        drop(sink);
+        let (interest, _) = wait.poll_interest(false).unwrap();
+        assert_eq!(
+            poll_live(wake.as_fd(), signal.as_fd(), false, interest, 0)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::BrokenPipe
         );
     }
 }

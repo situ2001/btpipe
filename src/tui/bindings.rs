@@ -7,6 +7,7 @@ pub(super) enum Context {
     Takeover,
     DevicesUnavailable,
     Starting,
+    Reconnecting,
     Streaming,
     Busy,
     MoreActions,
@@ -35,6 +36,7 @@ pub(super) enum Action {
     RefreshDevices,
     OpenSettings,
     ToggleAutoOutput,
+    ToggleAutoReconnect,
     ToggleFollowRate,
     ToggleTakeover,
     SwitchInput,
@@ -71,9 +73,15 @@ pub(super) fn registry() -> Registry<Context, Action> {
         "Take over & start",
         [(Enter, Act::StartStream)],
     );
-    registry.register(Local(At::Starting), "Stop", [(Enter, Act::StopStream)]);
-    registry.register(Local(At::Streaming), "Stop", [(Enter, Act::StopStream)]);
-    for context in [At::Devices, At::Takeover, At::DevicesUnavailable, At::Streaming] {
+    for context in [At::Starting, At::Streaming, At::Reconnecting] {
+        registry.register(Local(context), "Stop", [(Enter, Act::StopStream)]);
+    }
+    for context in [
+        At::Devices,
+        At::Takeover,
+        At::DevicesUnavailable,
+        At::Streaming,
+    ] {
         registry.register(Local(context), "Settings", [(Tab, Act::SwitchFocus)]);
     }
     for context in [At::Starting, At::Busy] {
@@ -154,6 +162,7 @@ mod tests {
             (Context::Devices, Some(Action::StartStream), None),
             (Context::DevicesUnavailable, None, None),
             (Context::Starting, Some(Action::StopStream), None),
+            (Context::Reconnecting, Some(Action::StopStream), None),
             (Context::Streaming, Some(Action::StopStream), None),
             (
                 Context::MoreActions,
@@ -205,7 +214,12 @@ mod tests {
         for context in [Context::Devices, Context::Settings, Context::MoreActions] {
             assert_eq!(registry.resolve(context, tab), Some(Action::SwitchFocus));
         }
-        for context in [Context::Menu, Context::SettingsDirty, Context::ApplyingHal] {
+        for context in [
+            Context::Menu,
+            Context::SettingsDirty,
+            Context::ApplyingHal,
+            Context::Reconnecting,
+        ] {
             assert_eq!(registry.resolve(context, tab), None);
             assert_eq!(registry.resolve(context, quit), Some(Action::Quit));
         }

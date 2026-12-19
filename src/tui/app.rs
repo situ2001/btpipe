@@ -204,13 +204,14 @@ struct Settings {
     stream: StreamConfig,
     follow_rate: bool,
     auto_output: bool,
+    reconnect: bool,
     classic_xpc: bool,
     takeover: bool,
 }
 
-#[derive(Clone, Copy)]
 pub(super) enum Phase {
     Connecting,
+    Reconnecting(String),
     Negotiating,
     Configured,
     StartingTap,
@@ -297,6 +298,7 @@ impl App {
                 stream: StreamConfig::default(),
                 follow_rate,
                 auto_output,
+                reconnect: preferences.auto_reconnect(),
                 classic_xpc: true,
                 takeover: true,
             },
@@ -351,6 +353,7 @@ impl App {
             stream: self.resolved_stream_settings().0,
             follow_rate: self.settings.follow_rate,
             auto_output: self.settings.auto_output,
+            reconnect: self.settings.reconnect,
         }
     }
 
@@ -402,6 +405,9 @@ impl App {
         }
         match self.focus {
             Focus::Devices => match &self.active {
+                Some(active) if matches!(active.phase, Phase::Reconnecting(_)) => {
+                    Context::Reconnecting
+                }
                 Some(active)
                     if active.operation == Operation::Stream
                         && !matches!(active.phase, Phase::Stopping) =>
@@ -492,6 +498,11 @@ impl App {
                     action: Action::ToggleAutoOutput,
                 },
                 MenuItem {
+                    label: "Auto reconnect",
+                    value: Some(if self.settings.reconnect { "On" } else { "Off" }),
+                    action: Action::ToggleAutoReconnect,
+                },
+                MenuItem {
                     label: "Follow source rate",
                     value: Some(if self.settings.follow_rate {
                         "On"
@@ -577,6 +588,7 @@ impl App {
                 let keep_open = matches!(
                     chosen,
                     Action::ToggleAutoOutput
+                        | Action::ToggleAutoReconnect
                         | Action::ToggleFollowRate
                         | Action::ToggleTakeover
                         | Action::SwitchInput
@@ -597,6 +609,10 @@ impl App {
             Action::ToggleAutoOutput => {
                 self.settings.auto_output = !self.settings.auto_output;
                 self.preferences.set_auto_output(self.settings.auto_output);
+            }
+            Action::ToggleAutoReconnect => {
+                self.settings.reconnect = !self.settings.reconnect;
+                self.preferences.set_auto_reconnect(self.settings.reconnect);
             }
             Action::ToggleFollowRate => {
                 self.settings.follow_rate = !self.settings.follow_rate;
@@ -1011,6 +1027,11 @@ impl App {
                         event,
                         playback::Event::Configured { .. } | playback::Event::SettingsChanged { .. }
                     );
+                    if matches!(event, playback::Event::Reconnecting { .. }) {
+                        self.settings_editor = None;
+                        self.focus = Focus::Devices;
+                        self.last_error = None;
+                    }
                     if matches!(event, playback::Event::CaptureReady { .. }) {
                         self.trends
                             .ensure_started(Instant::now(), &active.device.normalized_address());
@@ -1149,19 +1170,25 @@ impl Active {
             }
             return Ok(());
         }
-        self.phase = match event {
+        match event {
             Playback::Connecting => {
                 self.stop_handler_ready = true;
-                Phase::Connecting
+                self.phase = Phase::Connecting;
             }
-            Playback::Negotiating => Phase::Negotiating,
+            Playback::Reconnecting { reason, .. } => {
+                self.target_kbps = None;
+                self.source_rate_hz = None;
+                self.volume = None;
+                self.applying_settings = false;
+                self.meter.silence(Instant::now());
+                self.phase = Phase::Reconnecting(reason);
+            }
+            Playback::Negotiating => self.phase = Phase::Negotiating,
             Playback::AvailableRates(rates) => {
                 self.rates = rates;
-                self.phase
             }
             Playback::AvailableChannelModes(modes) => {
                 self.channel_modes = modes;
-                self.phase
             }
             Playback::Configured {
                 target_kbps,
@@ -1174,62 +1201,56 @@ impl Active {
                 self.media_mtu = Some(media_mtu);
                 self.delay_tenths_ms = None;
                 self.set_applied_settings(config, target_kbps);
-                Phase::Configured
+                self.phase = Phase::Configured;
             }
             Playback::SettingsChanged {
                 config,
                 target_kbps,
             } => {
                 self.set_applied_settings(config, target_kbps);
-                self.phase
             }
             Playback::SettingsRejected(_) => unreachable!("settings errors are routed to App"),
-            Playback::StartingTap => Phase::StartingTap,
+            Playback::StartingTap => self.phase = Phase::StartingTap,
             Playback::CaptureReady {
                 input,
                 source_rate_hz,
             } => {
                 self.source_rate_hz = Some(source_rate_hz);
-                Phase::WaitingForAudio(input)
+                self.phase = Phase::WaitingForAudio(input);
             }
             Playback::SourceRateChanged { source_rate_hz } => {
                 self.source_rate_hz = Some(source_rate_hz);
-                self.phase
             }
             Playback::WaitingForAudio(input) => {
                 self.meter.silence(Instant::now());
-                Phase::WaitingForAudio(input)
+                self.phase = Phase::WaitingForAudio(input);
             }
             Playback::Suspended => {
                 self.meter.silence(Instant::now());
-                Phase::Suspended
+                self.phase = Phase::Suspended;
             }
             Playback::DelayReported { delay_tenths_ms } => {
                 self.delay_tenths_ms = Some(delay_tenths_ms);
-                self.phase
             }
             Playback::VolumeChanged(volume) => {
                 self.volume = Some(volume);
-                self.phase
             }
             Playback::AudioLevel(reading) => {
                 self.meter.record(reading, Instant::now());
-                self.phase
             }
             Playback::Progress { sent } => {
                 self.sent = sent;
-                Phase::Sending
+                self.phase = Phase::Sending;
             }
             Playback::BitrateChanged { target_kbps } => {
                 self.target_kbps = Some(target_kbps);
-                self.phase
             }
             Playback::TrendSample(_) => unreachable!("trend samples are routed to Trends"),
             Playback::Closed { sent } => {
                 self.sent = sent;
-                Phase::Closed
+                self.phase = Phase::Closed;
             }
-        };
+        }
         Ok(())
     }
 

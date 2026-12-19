@@ -199,6 +199,25 @@ fn channel_error(kind: &str, error: &io::Error) -> io::Error {
     io::Error::new(error.kind(), format!("open AVDTP {kind} channel: {error}"))
 }
 
+pub(crate) fn transport_failed(error: &io::Error) -> bool {
+    use io::ErrorKind;
+    matches!(
+        error.kind(),
+        ErrorKind::BrokenPipe
+            | ErrorKind::ConnectionAborted
+            | ErrorKind::ConnectionReset
+            | ErrorKind::ConnectionRefused
+            | ErrorKind::HostUnreachable
+            | ErrorKind::NetworkUnreachable
+            | ErrorKind::NetworkDown
+            | ErrorKind::NotConnected
+            | ErrorKind::UnexpectedEof
+            | ErrorKind::WriteZero
+            | ErrorKind::TimedOut
+            | ErrorKind::WouldBlock
+    )
+}
+
 impl State {
     // Media and signaling use separate channels. Only a terminal error on
     // signaling itself prevents us from releasing the remote endpoint.
@@ -495,9 +514,10 @@ impl State {
         self.pending_reply = Some(response);
         let written = self.flush_reply(send)?;
         if action == PeerAction::Release {
-            return Err(io::Error::other(format!(
-                "headset stopped the stream ({signal:#04x})"
-            )));
+            return Err(io::Error::new(
+                io::ErrorKind::ConnectionAborted,
+                format!("headset stopped the stream ({signal:#04x})"),
+            ));
         }
         Ok(written)
     }

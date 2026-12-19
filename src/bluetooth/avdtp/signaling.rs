@@ -23,6 +23,10 @@ impl PublicSocket {
     pub(super) fn new(channel: PublicChannel, mtu: u16) -> Self {
         Self { channel, mtu }
     }
+
+    pub(super) fn check_open(&self) -> io::Result<()> {
+        self.channel.check_open()
+    }
 }
 
 impl Signaling for PublicSocket {

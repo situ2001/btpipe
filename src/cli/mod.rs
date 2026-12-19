@@ -77,6 +77,9 @@ enum Command {
         /// Automatically route macOS default output to btpipe Output and restore on exit
         #[arg(long)]
         auto_output: bool,
+        /// Reconnect automatically if the Bluetooth link drops
+        #[arg(long)]
+        reconnect: bool,
         /// Paired headset name or Bluetooth address
         headset: String,
     },
@@ -166,6 +169,7 @@ fn execute(command: Command, tui_worker: bool, report: &mut dyn FnMut(Event)) ->
             crossfeed,
             follow_rate,
             auto_output,
+            reconnect,
             headset,
         } => {
             let bitrate = bitrate.for_rate(sample_rate).map_err(io::Error::other)?;
@@ -183,6 +187,7 @@ fn execute(command: Command, tui_worker: bool, report: &mut dyn FnMut(Event)) ->
                     },
                     follow_rate,
                     auto_output,
+                    reconnect,
                     telemetry: tui_worker,
                 },
                 &protocol::controls(tui_worker)?,
@@ -291,6 +296,12 @@ fn print_event(event: Event, waiting: &mut bool) {
                 config.bit_depth.label()
             );
         }
+        Event::Playback(Playback::Reconnecting { reason, retry_in }) => {
+            eprintln!(
+                "Reconnecting in {}s ({reason}). Press Ctrl-C to stop.",
+                retry_in.as_secs()
+            );
+        }
         Event::Playback(Playback::StartingTap) => {
             eprintln!("Starting Process Tap. Allow System Audio Recording if macOS asks.");
         }
@@ -361,6 +372,7 @@ mod cli_tests {
             "stream",
             "--xpc",
             "--takeover",
+            "--reconnect",
             "--input",
             "hal",
             "--bitrate",
@@ -371,7 +383,7 @@ mod cli_tests {
         .unwrap();
         assert!(cli.tui_events);
         assert!(
-            matches!(cli.command, Some(Command::Stream { bluetooth: BluetoothArgs { xpc: true, takeover: true }, input: Input::Hal, bitrate: BitrateArg::Auto, headset, .. }) if headset == "00-1A-7D-DA-71-13")
+            matches!(cli.command, Some(Command::Stream { bluetooth: BluetoothArgs { xpc: true, takeover: true }, input: Input::Hal, bitrate: BitrateArg::Auto, reconnect: true, headset, .. }) if headset == "00-1A-7D-DA-71-13")
         );
     }
 
@@ -396,6 +408,7 @@ mod cli_tests {
             bluetooth,
             input: Input::Hal,
             bitrate: BitrateArg::Auto,
+            reconnect: false,
             headset,
             ..
         }) = cli.command

@@ -7,7 +7,7 @@ use crate::stream_wake;
 use session::Session;
 #[cfg(test)]
 pub(super) use socket::read_ready;
-pub(super) use socket::{MEDIA, SIGNAL, WAKE, poll_live};
+pub(super) use socket::{MEDIA, MediaInterest, SIGNAL, WAKE, poll_live};
 use std::{
     ffi::CStr,
     io::{self, Read, Write},
@@ -303,7 +303,13 @@ mod tests {
 
         let submission = writer.send_live(b"must not be written", |wait| {
             let (fd, timeout) = wait.poll_interest()?;
-            match poll_live(wake.as_fd(), signal.as_fd(), false, Some(fd), timeout)? {
+            match poll_live(
+                wake.as_fd(),
+                signal.as_fd(),
+                false,
+                MediaInterest::Writable(fd),
+                timeout,
+            )? {
                 SIGNAL => {
                     let mut command = [0];
                     signal.read_exact(&mut command)?;
@@ -359,7 +365,13 @@ mod tests {
             assert_eq!(packet.bytes[4..8], ts.to_be_bytes());
             let submission = writer.send_live(packet.bytes, |wait| {
                 let (fd, timeout) = wait.poll_interest()?;
-                let ready = poll_live(wake.as_fd(), signal.as_fd(), false, Some(fd), timeout)?;
+                let ready = poll_live(
+                    wake.as_fd(),
+                    signal.as_fd(),
+                    false,
+                    MediaInterest::Writable(fd),
+                    timeout,
+                )?;
                 if ready & MEDIA != 0 {
                     return Ok(MediaReady::Empty);
                 }

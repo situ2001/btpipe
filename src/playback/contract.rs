@@ -24,6 +24,7 @@ pub(crate) struct StreamOptions {
     pub config: StreamConfig,
     pub follow_rate: bool,
     pub auto_output: bool,
+    pub reconnect: bool,
     pub telemetry: bool,
 }
 
@@ -36,6 +37,10 @@ pub(crate) enum VolumeState {
 #[derive(Deserialize, Serialize)]
 pub(crate) enum Event {
     Connecting,
+    Reconnecting {
+        reason: String,
+        retry_in: Duration,
+    },
     Negotiating,
     Configured {
         device: String,

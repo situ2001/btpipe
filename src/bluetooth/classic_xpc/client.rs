@@ -144,9 +144,10 @@ fn controller_is_powered(reply: DictionaryRef<'_>) -> io::Result<()> {
 fn decode_channel(args: DictionaryRef<'_>) -> io::Result<OpenedChannel> {
     let status = args.integer(RESULT);
     if status != 0 {
-        return Err(io::Error::other(format!(
-            "Classic L2CAP open rejected ({status})"
-        )));
+        return Err(io::Error::new(
+            io::ErrorKind::ConnectionRefused,
+            format!("Classic L2CAP open rejected ({status})"),
+        ));
     }
     let mtu = u16::try_from(args.integer(c"kCBMsgArgOutMTU"))
         .ok()
