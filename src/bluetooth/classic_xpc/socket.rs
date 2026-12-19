@@ -126,6 +126,30 @@ pub(in crate::bluetooth) fn poll_live(
     Ok(ready)
 }
 
+pub(super) fn is_writable(fd: BorrowedFd<'_>) -> io::Result<bool> {
+    let mut descriptor = pollfd {
+        fd: fd.as_raw_fd(),
+        events: libc::POLLOUT,
+        revents: 0,
+    };
+    loop {
+        match poll(std::slice::from_mut(&mut descriptor), 0) {
+            Ok(0) => return Ok(false),
+            Ok(_) => {
+                if descriptor.revents & libc::POLLNVAL != 0 {
+                    return Err(io::Error::from_raw_os_error(libc::EBADF));
+                }
+                if descriptor.revents & (libc::POLLERR | libc::POLLHUP) != 0 {
+                    return Err(io::Error::from_raw_os_error(libc::EPIPE));
+                }
+                return Ok(descriptor.revents & libc::POLLOUT != 0);
+            }
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error),
+        }
+    }
+}
+
 pub(super) fn wait_writable(fd: BorrowedFd<'_>, timeout: Duration, role: &Role) -> io::Result<()> {
     let mut descriptor = pollfd {
         fd: fd.as_raw_fd(),

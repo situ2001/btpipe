@@ -82,6 +82,9 @@ impl Channel {
     }
 
     pub(super) fn try_send_ready(&self, packet: &[u8]) -> io::Result<bool> {
+        if !socket::is_writable(self.socket.stream.as_fd())? {
+            return Ok(false);
+        }
         match socket::write_ready(self.socket.stream.as_fd(), packet) {
             Ok(count) if count == packet.len() => Ok(true),
             // A second write would be forwarded as a different SDU.
@@ -222,15 +225,12 @@ impl PacketSocket {
         } else {
             self.stream.set_write_timeout(Some(REQUEST_TIMEOUT))?;
         }
-        if matches!(self.role, Role::Media | Role::Avrcp(_)) {
-            socket::configure_queue(self.stream.as_fd(), mtu).map_err(|error| {
-                io::Error::new(
-                    error.kind(),
-                    format!("configure Classic XPC packet send queue: {error}"),
-                )
-            })?;
-        }
-        Ok(())
+        socket::configure_queue(self.stream.as_fd(), mtu).map_err(|error| {
+            io::Error::new(
+                error.kind(),
+                format!("configure Classic XPC packet send queue: {error}"),
+            )
+        })
     }
 
     fn wait_writable(&self, timeout: Duration) -> io::Result<()> {
@@ -477,5 +477,40 @@ mod tests {
         }
         let size = peer.read(&mut sdu).unwrap();
         assert_eq!(&sdu[..size], second.as_slice());
+    }
+
+    #[test]
+    fn signaling_socket_keeps_back_to_back_packets_separate_in_a_daemon_sized_read() {
+        const MTU: usize = 672;
+        let (stream, mut peer) = UnixStream::pair().unwrap();
+        peer.set_read_timeout(Some(REQUEST_TIMEOUT)).unwrap();
+        let writer = PacketSocket {
+            stream,
+            role: Role::Signaling { takeover: false },
+        };
+        writer.configure(MTU as u16).unwrap();
+
+        let delay_accept = [0x52, 0x0d];
+        let open = [0x50, 0x06, 0x08];
+        assert!(socket::is_writable(writer.stream.as_fd()).unwrap());
+        assert_eq!(
+            socket::write_ready(writer.stream.as_fd(), &delay_accept).unwrap(),
+            delay_accept.len()
+        );
+        assert!(
+            !socket::is_writable(writer.stream.as_fd()).unwrap(),
+            "signaling socket stayed writable while the previous SDU was unread"
+        );
+
+        let mut sdu = [0; MTU];
+        let size = peer.read(&mut sdu).unwrap();
+        assert_eq!(&sdu[..size], delay_accept.as_slice());
+        assert!(socket::is_writable(writer.stream.as_fd()).unwrap());
+        assert_eq!(
+            socket::write_ready(writer.stream.as_fd(), &open).unwrap(),
+            open.len()
+        );
+        let size = peer.read(&mut sdu).unwrap();
+        assert_eq!(&sdu[..size], open.as_slice());
     }
 }
