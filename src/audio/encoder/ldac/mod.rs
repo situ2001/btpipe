@@ -103,11 +103,14 @@ impl Bitrate {
     pub const TIERS: [Self; 3] = [Self::MQ, Self::SQ, Self::HQ];
     pub const DEFAULT: Self = Self::SQ;
 
-    // EQMIDs in ldacBT.h and ldacBT_ex.h, ordered by the vendored preset table.
-    // These bitrates are for 48 kHz stereo.
-    const PRESETS: [Self; 5] = [
+    // ABR follows the patched 2-DH5 table down to MQ. Private EQMIDs
+    // use the nominal 48 kHz bitrate and stay out of the selectable tiers.
+    const PRESETS: [Self; 8] = [
         Self::HQ,
+        Self::preset(882, 882),
+        Self::preset(768, 768),
         Self::SQ,
+        Self::preset(576, 576),
         Self::Q0,             // Q0
         Self::preset(396, 4), // Q1
         Self::MQ,
@@ -389,7 +392,7 @@ mod tests {
 
     #[test]
     fn every_preset_encodes_at_its_selected_bitrate() {
-        let expected = [990, 660, 492, 396, 330];
+        let expected = [990, 882, 768, 660, 576, 492, 396, 330];
         assert!(Bitrate::supported_kbps().eq(expected));
 
         let mut pcm = [0.0; SAMPLES_PER_BLOCK];

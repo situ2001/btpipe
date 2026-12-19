@@ -601,7 +601,8 @@ mod tests {
                 started: now - Duration::from_millis(100),
                 ..sent_packet(now)
             })?;
-            assert_eq!(output.encoder.target_kbps(), 660);
+            assert_eq!(output.encoder.target_kbps(), 882);
+            let target = Bitrate::from_kbps(882).ok_or(io::ErrorKind::InvalidData)?;
             // Leave an encoded frame at 48 kHz or half a PCM frame at 96 kHz.
             assert!(
                 output
@@ -623,7 +624,7 @@ mod tests {
             )?;
 
             let (resumed, _) = packet(&mut output.encoder, 0.0)?;
-            let (silent, _) = packet(&mut encoder(BitrateMode::Fixed(Bitrate::SQ))?, 0.0)?;
+            let (silent, _) = packet(&mut encoder(BitrateMode::Fixed(target))?, 0.0)?;
             assert_eq!(&resumed[2..4], &1u16.to_be_bytes());
             assert_eq!(&resumed[4..8], &samples.to_be_bytes());
             assert_eq!(&resumed[12..], &silent[12..]);

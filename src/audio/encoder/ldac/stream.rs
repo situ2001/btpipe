@@ -130,6 +130,9 @@ impl StreamEncoder {
     }
 
     pub(crate) fn discontinuity(&mut self) {
+        if let Some(abr) = &mut self.abr {
+            abr.discontinuity();
+        }
         // Waiting and SUSPEND can describe the same gap. Discard libldac's
         // buffered PCM and encoded frames once, before the next input block.
         self.reset_pending = true;

@@ -6,10 +6,13 @@ use std::{
 
 const PAUSE_GAP: Duration = Duration::from_millis(250);
 const MAX_LAG: Duration = Duration::from_millis(40);
+const SEVERE_LAG: Duration = Duration::from_millis(120);
+const REPEATED_DROP: Duration = Duration::from_millis(500);
 const LOAD_WINDOW: Duration = Duration::from_millis(100);
 const RECOVERY_LOAD: f64 = 0.60;
 const RECOVERY_TIME: Duration = Duration::from_secs(2);
-const STEP_TIME: Duration = Duration::from_millis(600);
+const STEP_TIME: Duration = Duration::from_secs(1);
+const MAX_BACKOFF: Duration = Duration::from_secs(16);
 
 pub(super) struct Abr {
     ceiling: Bitrate,
@@ -17,6 +20,16 @@ pub(super) struct Abr {
     lag: Duration,
     healthy: Duration,
     window: Window,
+    recovery: Recovery,
+    // Each entry is the healthy audio required to retry that preset.
+    backoff: [Duration; Bitrate::PRESETS.len()],
+}
+
+enum Recovery {
+    Waiting,
+    Dropped(Instant),
+    Probing,
+    Stable,
 }
 
 #[derive(Default)]
@@ -33,7 +46,18 @@ impl Abr {
             lag: Duration::ZERO,
             healthy: Duration::ZERO,
             window: Window::default(),
+            recovery: Recovery::Waiting,
+            backoff: [Duration::ZERO; Bitrate::PRESETS.len()],
         }
+    }
+
+    pub(super) fn discontinuity(&mut self) {
+        // A gap invalidates timing samples, but does not prove a failed tier is usable.
+        self.last_completed = None;
+        self.lag = Duration::ZERO;
+        self.healthy = Duration::ZERO;
+        self.window = Window::default();
+        self.recovery = Recovery::Waiting;
     }
 
     pub(super) fn observe_send(
@@ -48,9 +72,7 @@ impl Abr {
             .last_completed
             .is_some_and(|last| started - last >= PAUSE_GAP)
         {
-            self.lag = Duration::ZERO;
-            self.healthy = Duration::ZERO;
-            self.window = Window::default();
+            self.discontinuity();
         }
         self.last_completed = Some(completed);
 
@@ -68,7 +90,7 @@ impl Abr {
         let window = std::mem::take(&mut self.window);
         let load = window.submit.div_duration_f64(window.audio);
         let lag = self.lag;
-        let target = self.next_bitrate(current, load, window.audio);
+        let target = self.next_bitrate(current, load, window.audio, completed);
         tracing::trace!(
             load,
             submit_ratio = submit.div_duration_f64(period),
@@ -84,29 +106,65 @@ impl Abr {
         Ok(target)
     }
 
-    fn next_bitrate(&mut self, current: Bitrate, load: f64, audio: Duration) -> Option<Bitrate> {
+    fn next_bitrate(
+        &mut self,
+        current: Bitrate,
+        load: f64,
+        audio: Duration,
+        completed: Instant,
+    ) -> Option<Bitrate> {
+        let Some(index) = Bitrate::presets().position(|preset| preset == current) else {
+            unreachable!("ABR always selects a configured LDAC preset");
+        };
         if self.lag >= MAX_LAG {
-            self.lag = Duration::ZERO;
-            self.healthy = Duration::ZERO;
-            return Bitrate::presets().find(|preset| preset.kbps() < current.kbps());
+            return self.lower_bitrate(index, completed);
         }
 
-        if current.kbps() >= self.ceiling.kbps() {
-            return None;
-        }
         if load > RECOVERY_LOAD {
             self.healthy = self.healthy.saturating_sub(audio);
             return None;
         }
         self.healthy += audio;
-        if self.healthy < RECOVERY_TIME {
+
+        // Healthy playback also validates a tier after a gap interrupted its probe.
+        if self.healthy >= STEP_TIME {
+            self.backoff[index] = Duration::ZERO;
+            if matches!(self.recovery, Recovery::Probing) {
+                self.recovery = Recovery::Stable;
+            }
+        }
+        if current == self.ceiling {
             return None;
         }
-        // Keep part of a sustained recovery, but sample each higher rate before climbing again.
-        self.healthy -= STEP_TIME;
-        Bitrate::presets()
-            .rev()
-            .find(|preset| preset.kbps() > current.kbps() && preset.kbps() <= self.ceiling.kbps())
+        let wait = match self.recovery {
+            Recovery::Probing | Recovery::Stable => STEP_TIME,
+            Recovery::Waiting | Recovery::Dropped(_) => RECOVERY_TIME,
+        };
+        let higher = index - 1;
+        if self.healthy < wait.max(self.backoff[higher]) {
+            return None;
+        }
+        self.healthy = Duration::ZERO;
+        self.recovery = Recovery::Probing;
+        Some(Bitrate::PRESETS[higher])
+    }
+
+    fn lower_bitrate(&mut self, index: usize, completed: Instant) -> Option<Bitrate> {
+        let repeated =
+            matches!(self.recovery, Recovery::Dropped(last) if completed - last <= REPEATED_DROP);
+        let steps = if self.lag >= SEVERE_LAG || repeated {
+            2
+        } else {
+            1
+        };
+        if matches!(self.recovery, Recovery::Probing) {
+            self.backoff[index] = (self.backoff[index].max(RECOVERY_TIME) * 2).min(MAX_BACKOFF);
+        }
+        self.recovery = Recovery::Dropped(completed);
+        self.lag = Duration::ZERO;
+        self.healthy = Duration::ZERO;
+        let lower = (index + steps).min(Bitrate::PRESETS.len() - 1);
+        (lower != index).then_some(Bitrate::PRESETS[lower])
     }
 }
 
@@ -120,10 +178,10 @@ mod tests {
     use super::*;
     use crate::audio::pcm::{SAMPLES_PER_BLOCK, SampleRate};
 
-    const RATE: SampleRate = SampleRate::Hz96000;
     const READY: Duration = Duration::from_micros(400);
 
     struct Link {
+        rate: SampleRate,
         stream: StreamEncoder,
         clock: Instant,
         sequence: u16,
@@ -133,10 +191,13 @@ mod tests {
 
     impl Link {
         fn new(mode: BitrateMode) -> Self {
-            let stream =
-                StreamEncoder::new(895, RATE, ChannelMode::Stereo, BitDepth::Float32, mode)
-                    .unwrap();
+            Self::with_format(mode, SampleRate::Hz96000, ChannelMode::Stereo)
+        }
+
+        fn with_format(mode: BitrateMode, rate: SampleRate, channels: ChannelMode) -> Self {
+            let stream = StreamEncoder::new(679, rate, channels, BitDepth::Float32, mode).unwrap();
             Self {
+                rate,
                 stream,
                 clock: Instant::now(),
                 sequence: 0,
@@ -146,6 +207,7 @@ mod tests {
         }
 
         fn send(&mut self, cost: impl FnOnce(Duration) -> Duration) -> Option<u32> {
+            let target = self.stream.target_kbps();
             let mut pcm = [0.0; SAMPLES_PER_BLOCK];
             let packet = loop {
                 if let Some(packet) = self.stream.packet(&mut pcm).unwrap() {
@@ -154,13 +216,18 @@ mod tests {
             };
             assert_eq!(&packet.bytes[2..4], &self.sequence.to_be_bytes());
             assert_eq!(&packet.bytes[4..8], &self.timestamp.to_be_bytes());
+            assert!(packet.bytes.len() <= 679);
             let samples = packet.samples;
-            assert_eq!(samples, u32::from(packet.bytes[12]) * 256);
+            assert_eq!(
+                samples,
+                u32::from(packet.bytes[12]) * super::super::frame_samples(self.rate)
+            );
             self.sequence += 1;
             self.timestamp += samples;
-            self.payload_kbps = packet.payload_len() as u32 * 8 * RATE.hz() / samples / 1000;
+            self.payload_kbps = packet.payload_len() as u32 * 8 * self.rate.hz() / samples / 1000;
 
-            let period = Duration::from_secs_f64(f64::from(samples) / f64::from(RATE.hz()));
+            assert_eq!(self.payload_kbps, target);
+            let period = Duration::from_secs_f64(f64::from(samples) / f64::from(self.rate.hz()));
             let submit = cost(period);
             let started = self.clock;
             self.clock += period.max(submit);
@@ -206,24 +273,42 @@ mod tests {
     }
 
     #[test]
-    fn sustained_overload_and_recovery_step_through_presets_without_resetting_rtp() {
-        let mut link = Link::new(BitrateMode::Auto);
-        let overloaded = |period: Duration| period * 7 / 4;
-        assert_eq!(link.play(150, overloaded), [660]);
-        assert_eq!(link.play(600, overloaded), [492, 396, 330]);
-        assert_eq!(link.payload_kbps, 330);
+    fn sustained_overload_skips_steps_and_recovery_visits_every_preset_without_resetting_rtp() {
+        for rate in SampleRate::OPTIONS {
+            let descending = match rate {
+                SampleRate::Hz44100 | SampleRate::Hz88200 => {
+                    [909, 810, 705, 606, 529, 452, 363, 303]
+                }
+                SampleRate::Hz48000 | SampleRate::Hz96000 => {
+                    [990, 882, 768, 660, 576, 492, 396, 330]
+                }
+            };
+            let mut ascending = descending;
+            ascending.reverse();
+            for channels in ChannelMode::OPTIONS {
+                let mut link = Link::with_format(BitrateMode::Auto, rate, channels);
+                let overloaded = |period: Duration| period * 7 / 4;
+                assert_eq!(link.play(150, overloaded), [descending[1]]);
+                assert_eq!(
+                    link.play(1000, overloaded),
+                    [descending[3], descending[5], descending[7]]
+                );
+                assert_eq!(link.payload_kbps, ascending[0]);
 
-        let mut recovering = occasional_jitter();
-        assert!(link.play(1800, &mut recovering).is_empty());
-        assert_eq!(link.play(600, &mut recovering), [396]);
-        assert_eq!(link.play(2000, recovering), [492, 660, 990]);
-        assert_eq!(link.payload_kbps, 990);
+                let mut recovering = occasional_jitter();
+                assert!(link.play(1800, &mut recovering).is_empty());
+                assert_eq!(link.play(600, &mut recovering), [ascending[1]]);
+                assert!(link.play(500, &mut recovering).is_empty());
+                assert_eq!(link.play(9000, recovering), ascending[2..]);
+                assert_eq!(link.payload_kbps, descending[0]);
+            }
+        }
     }
 
     #[test]
-    fn a_long_submit_drops_one_step_and_marginal_capacity_holds_it() {
+    fn a_long_submit_drops_two_steps_and_marginal_capacity_holds_it() {
         let mut link = Link::new(BitrateMode::Auto);
-        assert_eq!(link.send(|_| Duration::from_millis(300)), Some(660));
+        assert_eq!(link.send(|_| Duration::from_millis(300)), Some(768));
         let mut slow = false;
         let changes = link.play(5000, |period| {
             slow = !slow;
@@ -234,23 +319,95 @@ mod tests {
             }
         });
         assert!(changes.is_empty());
-        assert_eq!(link.payload_kbps, 660);
-        assert_eq!(link.play(2500, occasional_jitter()), [990]);
+        assert_eq!(link.payload_kbps, 768);
+        assert_eq!(link.play(2500, occasional_jitter()), [882]);
+        assert_eq!(link.play(1500, occasional_jitter()), [990]);
     }
 
     #[test]
-    fn a_pause_discards_both_lag_and_recovery_progress() {
+    fn failed_probes_back_off_until_the_higher_tier_holds() {
         let mut link = Link::new(BitrateMode::Auto);
-        let burst = |period| period + Duration::from_millis(25);
-        assert_eq!(link.send(burst), None);
-        link.clock += Duration::from_secs(5);
-        assert_eq!(link.send(burst), None);
-        assert_eq!(link.send(burst), Some(660));
+        for wait_ms in [2000, 4000, 8000, 16000, 16000] {
+            assert_eq!(
+                link.send(|period| period + Duration::from_millis(40)),
+                Some(882)
+            );
+            assert!(link.play(wait_ms - 100, |_| READY).is_empty());
+            assert_eq!(link.play(250, |_| READY), [990]);
+        }
+        assert!(link.play(1200, |_| READY).is_empty());
+        assert_eq!(
+            link.send(|period| period + Duration::from_millis(40)),
+            Some(882)
+        );
+        assert_eq!(link.play(2200, |_| READY), [990]);
+    }
 
-        assert!(link.play(1500, |_| READY).is_empty());
-        link.clock += Duration::from_secs(5);
-        assert!(link.play(1000, |_| READY).is_empty());
-        assert_eq!(link.play(1500, |_| READY), [990]);
+    #[test]
+    fn slow_overload_still_counts_as_a_failed_probe() {
+        let mut link = Link::new(BitrateMode::Auto);
+        assert_eq!(
+            link.send(|period| period + Duration::from_millis(40)),
+            Some(882)
+        );
+        assert_eq!(link.play(2200, |_| READY), [990]);
+
+        // At 103% load, lag crosses 40 ms only after more than a second.
+        assert_eq!(link.play(1500, |period| period * 103 / 100), [882]);
+        assert!(link.play(3800, |_| READY).is_empty());
+        assert_eq!(link.play(400, |_| READY), [990]);
+    }
+
+    #[test]
+    fn healthy_playback_after_a_pause_clears_ceiling_backoff() {
+        let mut link = Link::new(BitrateMode::Auto);
+        let stall = |period: Duration| period + Duration::from_millis(40);
+        assert_eq!(link.send(stall), Some(882));
+        assert_eq!(link.play(2200, |_| READY), [990]);
+        assert_eq!(link.send(stall), Some(882));
+        assert_eq!(link.play(4200, |_| READY), [990]);
+
+        link.stream.discontinuity();
+        assert!(link.play(1200, |_| READY).is_empty());
+        assert_eq!(link.send(stall), Some(882));
+        assert_eq!(link.play(2200, |_| READY), [990]);
+    }
+
+    #[test]
+    fn severe_probe_failure_only_delays_retrying_that_tier() {
+        let mut link = Link::new(BitrateMode::Auto);
+        assert_eq!(
+            link.send(|period| period + Duration::from_millis(40)),
+            Some(882)
+        );
+        assert_eq!(link.play(2200, |_| READY), [990]);
+        assert_eq!(
+            link.send(|period| period + Duration::from_millis(120)),
+            Some(768)
+        );
+        assert_eq!(link.play(2200, |_| READY), [882]);
+        assert!(link.play(3500, |_| READY).is_empty());
+        assert_eq!(link.play(600, |_| READY), [990]);
+    }
+
+    #[test]
+    fn pauses_and_explicit_gaps_discard_lag_and_recovery_progress() {
+        for gap in [
+            |link: &mut Link| link.clock += Duration::from_secs(5),
+            |link: &mut Link| link.stream.discontinuity(),
+        ] {
+            let mut link = Link::new(BitrateMode::Auto);
+            let burst = |period| period + Duration::from_millis(25);
+            assert_eq!(link.send(burst), None);
+            gap(&mut link);
+            assert_eq!(link.send(burst), None);
+            assert_eq!(link.send(burst), Some(882));
+
+            assert!(link.play(1500, |_| READY).is_empty());
+            gap(&mut link);
+            assert!(link.play(1000, |_| READY).is_empty());
+            assert_eq!(link.play(1500, |_| READY), [990]);
+        }
     }
 
     #[test]
@@ -263,9 +420,9 @@ mod tests {
         assert_eq!(sq.payload_kbps, 660);
 
         let overloaded = |period: Duration| period * 7 / 4;
-        assert_eq!(sq.play(600, overloaded), [492, 396, 330]);
+        assert_eq!(sq.play(600, overloaded), [576, 396, 330]);
         assert_eq!(sq.payload_kbps, 330);
-        assert_eq!(sq.play(4000, |_| READY), [396, 492, 660]);
+        assert_eq!(sq.play(5500, |_| READY), [396, 492, 576, 660]);
         assert!(sq.play(3000, |_| READY).is_empty());
         assert_eq!(sq.payload_kbps, 660);
 
