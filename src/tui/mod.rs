@@ -26,8 +26,8 @@ pub(crate) fn run() -> io::Result<()> {
             };
             if event::poll(poll_interval)?
                 && let Event::Key(key) = event::read()?
-                && !app.quitting
                 && let Some(action) = registry.resolve(app.key_context(), key)
+                && (!app.quitting() || action == bindings::Action::Quit)
             {
                 app.perform(action);
             }

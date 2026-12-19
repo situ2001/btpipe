@@ -24,7 +24,7 @@ const LABEL_WIDTH: usize = 12;
 
 pub(super) fn render(frame: &mut Frame, app: &mut App, registry: &Registry<Context, Action>) {
     let context = app.key_context();
-    let footer_lines = footer_lines(app.quitting, registry, context, frame.area().width);
+    let footer_lines = footer_lines(app, registry, context, frame.area().width);
     let footer_height = u16::try_from(footer_lines.len().clamp(1, 3)).unwrap_or(3);
     let [header, body, footer] = Layout::vertical([
         Constraint::Length(1),
@@ -175,13 +175,18 @@ fn split_body(
 }
 
 fn footer_lines(
-    quitting: bool,
+    app: &App,
     registry: &Registry<Context, Action>,
     context: Context,
     width: u16,
 ) -> Vec<Line<'static>> {
-    if quitting {
-        return vec![Line::from(" Finishing current operation...").fg(Color::Yellow)];
+    if app.quitting() {
+        let text = if app.active.is_some() {
+            " Stopping worker...  Ctrl+C to force quit"
+        } else {
+            " Finishing current operation..."
+        };
+        return vec![Line::from(text).fg(Color::Yellow)];
     }
     let max_width = usize::from(width.max(1));
     let mut lines = Vec::new();

@@ -33,7 +33,7 @@ pub(super) struct App {
     pub(super) settings_editor: Option<SettingsEditor>,
     pub(super) notice: Option<&'static str>,
     pub(super) last_error: Option<String>,
-    pub(super) quitting: bool,
+    quit_deadline: Option<Instant>,
     focus: Focus,
     settings: Settings,
     device_profiles: HashMap<String, StreamConfig>,
@@ -306,7 +306,7 @@ impl App {
             settings_editor: None,
             notice: None,
             last_error: None,
-            quitting: false,
+            quit_deadline: None,
             preferences,
             probes: HashMap::new(),
             hal_status: None,
@@ -317,6 +317,9 @@ impl App {
     pub(super) fn tick(&mut self) {
         self.poll_playback();
         self.poll_hal_change();
+        if self.quitting() {
+            return;
+        }
         let now = Instant::now();
         if let Some(active) = &mut self.active {
             active.meter.decay(now);
@@ -350,9 +353,16 @@ impl App {
         }
     }
 
+    pub(super) fn quitting(&self) -> bool {
+        self.quit_deadline.is_some()
+    }
+
     pub(super) fn done(&self) -> bool {
-        self.quitting
-            && self.active.is_none()
+        let Some(deadline) = self.quit_deadline else {
+            return false;
+        };
+        // A live worker is killed and reaped on drop after its grace period.
+        (self.active.is_none() || Instant::now() >= deadline)
             && !self.dialog.as_ref().is_some_and(HalDialog::applying)
     }
 
@@ -521,8 +531,13 @@ impl App {
     pub(super) fn perform(&mut self, action: Action) {
         match action {
             Action::Quit => {
-                self.quitting = true;
-                self.stop_active();
+                let now = Instant::now();
+                if self.quitting() {
+                    self.quit_deadline = Some(now);
+                } else {
+                    self.quit_deadline = Some(now + Duration::from_secs(2));
+                    self.stop_active();
+                }
             }
             Action::SwitchFocus => self.switch_focus(),
             Action::FocusDevices | Action::CloseMenu => self.focus = Focus::Devices,
@@ -1085,7 +1100,8 @@ impl App {
             }
         };
         let action = task.action;
-        let resume_stream = dialog.resume_stream && action != HalAction::Uninstall;
+        let resume_stream =
+            self.quit_deadline.is_none() && dialog.resume_stream && action != HalAction::Uninstall;
         dialog.task = None;
         match result {
             Ok(()) => {

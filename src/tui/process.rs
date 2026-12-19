@@ -157,7 +157,12 @@ impl Worker {
 
 impl Drop for Worker {
     fn drop(&mut self) {
-        let _ = self.stop();
-        let _ = self.child.wait();
+        // Normal completion has already reaped the child in poll(). The TUI
+        // also drops the worker on forced quit, when SIGTERM has not worked.
+        if let Ok(None) = self.child.try_wait()
+            && self.child.kill().is_ok()
+        {
+            let _ = self.child.wait();
+        }
     }
 }
