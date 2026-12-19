@@ -33,6 +33,7 @@ objc2-core-audio = { version = "0.3.2", default-features = false, features = ["A
 objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSObject", "NSArray", "NSDate", "NSDictionary", "NSObjCRuntime", "NSRunLoop", "NSString", "NSUserDefaults", "NSUUID", "NSValue"] }
 ratatui = { version = "0.30.2", default-features = false, features = ["crossterm_0_29"] }
 rtrb = "0.3.2"
+rustfft = "6.4"
 rustix = { version = "1", features = ["net"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
