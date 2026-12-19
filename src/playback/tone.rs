@@ -9,13 +9,28 @@ use crate::{
         pcm::{FRAMES_PER_BLOCK, SAMPLE_RATE, SAMPLES_PER_BLOCK},
     },
     bluetooth::Backend,
+    stream_wake::{self, StreamWake},
 };
-use std::{f64::consts::TAU, io, time::Instant};
+use std::{
+    f64::consts::TAU,
+    io,
+    time::{Duration, Instant},
+};
 
 pub(crate) fn play_test_tone(
     query: &str,
     backend: Backend,
     report: &mut dyn FnMut(Event),
+) -> io::Result<()> {
+    let wake = stream_wake::watch_stop(matches!(backend, Backend::ClassicXpc { .. }))?;
+    play(query, backend, report, wake.as_ref()).or_else(super::finish_on_stop)
+}
+
+fn play(
+    query: &str,
+    backend: Backend,
+    report: &mut dyn FnMut(Event),
+    wake: Option<&StreamWake>,
 ) -> io::Result<()> {
     const TONE_FRAMES: usize = 2 * SAMPLE_RATE as usize;
     const TONE_HZ: f64 = 440.0;
@@ -27,8 +42,8 @@ pub(crate) fn play_test_tone(
         ..StreamConfig::default()
     };
     let sent = link.with_stream(config, report, |media, encoder, _, _, report| {
-        let mut driver = media.drive(None)?;
-        let mut output = Output::new(config, encoder, report, None);
+        let mut driver = media.drive(wake)?;
+        let mut output = Output::new(config, encoder, report, Duration::ZERO, None);
         let phase_per_frame = TAU * TONE_HZ / f64::from(SAMPLE_RATE);
         let start = Instant::now();
         let mut block = [0.0; SAMPLES_PER_BLOCK];
@@ -38,6 +53,7 @@ pub(crate) fn play_test_tone(
                 *frame = [phase.sin() as f32 * AMPLITUDE; 2];
             }
             driver.wait_until(start + time_for_samples(first_frame as u64, config.sample_rate))?;
+            stream_wake::check_stop()?;
             output.send_tone_block(&mut driver, &mut block)?;
         }
         driver.wait_until(start + time_for_samples(TONE_FRAMES as u64, config.sample_rate))?;

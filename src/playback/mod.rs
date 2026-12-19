@@ -10,3 +10,11 @@ mod tone;
 pub(crate) use contract::{Event, StreamConfig, StreamOptions, VolumeState};
 pub(crate) use system::stream_system_audio;
 pub(crate) use tone::play_test_tone;
+
+fn finish_on_stop(error: std::io::Error) -> std::io::Result<()> {
+    if error.kind() == std::io::ErrorKind::Interrupted && crate::stream_wake::stopping() {
+        Ok(())
+    } else {
+        Err(error)
+    }
+}

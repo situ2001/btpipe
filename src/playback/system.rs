@@ -40,13 +40,7 @@ pub(crate) fn stream_system_audio(
         wake.as_ref(),
         report,
     )
-    .or_else(|error| {
-        if error.kind() == io::ErrorKind::Interrupted && stream_wake::stopping() {
-            Ok(())
-        } else {
-            Err(error)
-        }
-    })
+    .or_else(super::finish_on_stop)
 }
 
 fn stream(
@@ -120,8 +114,10 @@ fn stream(
                         ));
                     }
                 }
-                let started = *trend_started.get_or_insert_with(Instant::now);
-                let telemetry = LiveTelemetry::new(input, sent, started, config.sample_rate);
+                let telemetry = options.telemetry.then(|| {
+                    let started = *trend_started.get_or_insert_with(Instant::now);
+                    Box::new(LiveTelemetry::new(input, started, config.sample_rate))
+                });
                 report(Event::CaptureReady {
                     input,
                     source_rate_hz: capture.source_rate_hz(),
@@ -140,7 +136,7 @@ fn stream(
                         report(Event::VolumeChanged(VolumeState::Software));
                     }
                 }
-                let mut output = Output::new(config, encoder, report, Some(telemetry));
+                let mut output = Output::new(config, encoder, report, sent, telemetry);
                 output.run(
                     media,
                     capture,

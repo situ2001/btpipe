@@ -180,6 +180,7 @@ fn execute(command: Command, tui_worker: bool, report: &mut dyn FnMut(Event)) ->
                     },
                     follow_rate,
                     auto_output,
+                    telemetry: tui_worker,
                 },
                 &protocol::controls(tui_worker)?,
                 &mut |event| report(Event::Playback(event)),

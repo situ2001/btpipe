@@ -18,9 +18,7 @@ impl DspProcessor {
         };
         let (frames, _) = block.as_chunks_mut::<2>();
         for frame in frames {
-            let (left, right) = crossfeed.process(f64::from(frame[0]), f64::from(frame[1]));
-            frame[0] = left as f32;
-            frame[1] = right as f32;
+            *frame = crossfeed.process(*frame);
         }
     }
 }

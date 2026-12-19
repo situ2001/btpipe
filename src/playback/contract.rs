@@ -24,6 +24,7 @@ pub(crate) struct StreamOptions {
     pub config: StreamConfig,
     pub follow_rate: bool,
     pub auto_output: bool,
+    pub telemetry: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]

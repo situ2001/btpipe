@@ -26,8 +26,7 @@ impl CrossfeedMode {
 pub(super) struct Crossfeed {
     input_gain: f64,
     pole: f64,
-    lp_left: f64,
-    lp_right: f64,
+    lp_difference: f64,
 }
 
 impl Crossfeed {
@@ -47,17 +46,22 @@ impl Crossfeed {
         Self {
             input_gain: dc_cross * (1.0 - pole),
             pole,
-            lp_left: 0.0,
-            lp_right: 0.0,
+            lp_difference: 0.0,
         }
     }
 
-    pub(super) fn process(&mut self, left: f64, right: f64) -> (f64, f64) {
-        self.lp_left = self.input_gain * left + self.pole * self.lp_left;
-        self.lp_right = self.input_gain * right + self.pole * self.lp_right;
-        (
-            left - self.lp_left + self.lp_right,
-            right - self.lp_right + self.lp_left,
-        )
+    pub(super) fn process(&mut self, frame: [f32; 2]) -> [f32; 2] {
+        let [left, right] = frame.map(|sample| {
+            if sample.is_finite() {
+                f64::from(sample)
+            } else {
+                0.0
+            }
+        });
+        self.lp_difference = self.input_gain * (left - right) + self.pole * self.lp_difference;
+        [
+            (left - self.lp_difference) as f32,
+            (right + self.lp_difference) as f32,
+        ]
     }
 }

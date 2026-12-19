@@ -24,28 +24,23 @@ pub(super) struct Output<'a> {
     config: StreamConfig,
     sent_samples: u64,
     report: &'a mut dyn FnMut(Event),
-    live: Option<LiveTelemetry>,
-    meter: LevelMeter,
+    sent_before: Duration,
+    live: Option<Box<LiveTelemetry>>,
     dsp: DspProcessor,
 }
 
 pub(super) struct LiveTelemetry {
     input: Input,
-    sent_before: Duration,
+    meter: LevelMeter,
     last_packet_at: Option<Instant>,
     trends: StreamTrends,
 }
 
 impl LiveTelemetry {
-    pub(super) fn new(
-        input: Input,
-        sent_before: Duration,
-        started: Instant,
-        rate: SampleRate,
-    ) -> Self {
+    pub(super) fn new(input: Input, started: Instant, rate: SampleRate) -> Self {
         Self {
             input,
-            sent_before,
+            meter: LevelMeter::new(rate),
             last_packet_at: None,
             trends: StreamTrends::new(started, rate),
         }
@@ -81,16 +76,13 @@ impl DelayReport {
     ) {
         // Approximate local HAL fetch and LDAC packetization latency.
         const LOCAL_PIPELINE_LATENCY_TENTHS_MS: u16 = 200;
-        let delay = if let Some(delay_tenths_ms) = pending {
+        if let Some(delay_tenths_ms) = pending {
             self.0 = Some(delay_tenths_ms);
             report(Event::DelayReported { delay_tenths_ms });
-            self.0
-        } else if capture.is_some() {
-            self.0.take()
-        } else {
-            None
-        };
-        if let (Some(capture), Some(delay_tenths_ms)) = (capture, delay) {
+        }
+        if let Some(capture) = capture
+            && let Some(delay_tenths_ms) = self.0.take()
+        {
             capture.set_reported_latency_tenths_ms(
                 delay_tenths_ms.saturating_add(LOCAL_PIPELINE_LATENCY_TENTHS_MS),
             );
@@ -103,15 +95,16 @@ impl<'a> Output<'a> {
         config: StreamConfig,
         encoder: StreamEncoder,
         report: &'a mut dyn FnMut(Event),
-        live: Option<LiveTelemetry>,
+        sent_before: Duration,
+        live: Option<Box<LiveTelemetry>>,
     ) -> Self {
         Self {
             encoder,
             config,
             sent_samples: 0,
             report,
+            sent_before,
             live,
-            meter: LevelMeter::new(),
             dsp: DspProcessor::new(config.sample_rate, config.crossfeed),
         }
     }
@@ -190,7 +183,9 @@ impl<'a> Output<'a> {
 
     fn process_pcm(&mut self, block: &mut PcmBlock) {
         self.dsp.process(block);
-        if let Some(reading) = self.meter.observe(block, self.config.sample_rate.hz()) {
+        if let Some(live) = &mut self.live
+            && let Some(reading) = live.meter.observe(block)
+        {
             (self.report)(Event::AudioLevel(reading));
         }
     }
@@ -258,11 +253,7 @@ impl<'a> Output<'a> {
     }
 
     pub(super) fn sent_duration(&self) -> Duration {
-        let sent_before = self
-            .live
-            .as_ref()
-            .map_or(Duration::ZERO, |live| live.sent_before);
-        sent_before + time_for_samples(self.sent_samples, self.config.sample_rate)
+        self.sent_before + time_for_samples(self.sent_samples, self.config.sample_rate)
     }
 
     pub(super) fn send_tone_block(
@@ -383,8 +374,8 @@ impl<'a> Output<'a> {
         }
         live.last_packet_at = None;
         let input = live.input;
+        live.meter.reset();
         self.flush_trends();
-        self.meter.reset();
         (self.report)(Event::WaitingForAudio(input));
         None
     }

@@ -2,12 +2,16 @@ use std::{
     io,
     os::fd::{BorrowedFd, FromRawFd, IntoRawFd, OwnedFd, RawFd},
     ptr,
-    sync::atomic::{AtomicBool, AtomicI32, Ordering::Relaxed},
+    sync::atomic::{
+        AtomicBool, AtomicI32,
+        Ordering::{Acquire, Relaxed, Release},
+    },
 };
 
 // The stream command runs once. Keep the pipe open until process exit so
 // neither a signal nor the audio callback can write to a closed or reused fd.
 static WRITE_FD: AtomicI32 = AtomicI32::new(-1);
+static WAKE_PENDING: AtomicBool = AtomicBool::new(false);
 static STOPPING: AtomicBool = AtomicBool::new(false);
 
 pub(crate) const STOP_CHECK_INTERVAL: std::time::Duration = std::time::Duration::from_millis(50);
@@ -21,15 +25,19 @@ impl StreamWake {
     }
 
     pub(crate) fn clear(&self) -> io::Result<()> {
-        let mut tokens = [0_u8; 256];
+        let mut token = 0_u8;
         loop {
             // SAFETY: The pipe is live and the buffer is writable.
-            match unsafe { libc::read(self.0, tokens.as_mut_ptr().cast(), tokens.len()) } {
-                1.. => continue,
+            match unsafe { libc::read(self.0, (&raw mut token).cast(), 1) } {
+                1 => {
+                    // Producers before this swap publish to the upcoming input check.
+                    // A later producer writes a new token that this read cannot drain.
+                    WAKE_PENDING.swap(false, Acquire);
+                    return Ok(());
+                }
                 0 => return Err(io::Error::from_raw_os_error(libc::EPIPE)),
                 _ => match io::Error::last_os_error() {
                     error if error.kind() == io::ErrorKind::Interrupted => continue,
-                    error if error.kind() == io::ErrorKind::WouldBlock => return Ok(()),
                     error => return Err(error),
                 },
             }
@@ -99,7 +107,7 @@ pub(crate) fn check_stop() -> io::Result<()> {
 
 pub(crate) fn notify() {
     let fd = WRITE_FD.load(Relaxed);
-    if fd < 0 {
+    if fd < 0 || WAKE_PENDING.swap(true, Release) {
         return;
     }
 
@@ -111,5 +119,28 @@ pub(crate) fn notify() {
         let token = 1_u8;
         while libc::write(fd, (&raw const token).cast(), 1) < 0 && *errno == libc::EINTR {}
         *errno = saved;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{fs::File, io::Read};
+
+    #[test]
+    fn one_token_per_burst_and_rearms_after_clear() -> io::Result<()> {
+        let wake = open_pipe()?;
+        let mut reader = File::from(wake.fd().try_clone_to_owned()?);
+        for _ in 0..2 {
+            notify();
+            notify();
+            wake.clear()?;
+            assert!(
+                reader
+                    .read(&mut [0])
+                    .is_err_and(|err| err.kind() == io::ErrorKind::WouldBlock)
+            );
+        }
+        Ok(())
     }
 }
