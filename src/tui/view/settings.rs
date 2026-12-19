@@ -1,8 +1,6 @@
 use super::ACCENT;
 use crate::tui::settings::{SettingsEditor, Slider};
 use ratatui::{
-    buffer::Buffer,
-    layout::Rect,
     style::{Color, Stylize},
     text::{Line, Span},
 };
@@ -10,17 +8,18 @@ use ratatui::{
 const LABEL_WIDTH: usize = 12;
 const PREFIX_WIDTH: usize = 2 + LABEL_WIDTH;
 const TURBO_ACCENT: Color = Color::Rgb(192, 132, 252);
-const TURBO_TRACK: Color = Color::Rgb(233, 213, 255);
-const TURBO_DIM_FG: Color = Color::Rgb(216, 198, 252);
+const TURBO_TRACK: Color = Color::Rgb(192, 132, 252);
 
 pub(super) fn rows(
     editor: &SettingsEditor,
     editing: bool,
     live_auto_kbps: Option<u32>,
     inner_width: u16,
-) -> [Line<'static>; Slider::OPTIONS.len()] {
+    phase_secs: f32,
+) -> Vec<Line<'static>> {
     let value_width = usize::from(inner_width).saturating_sub(PREFIX_WIDTH);
-    Slider::OPTIONS.map(|slider| {
+    let mut lines = Vec::with_capacity(Slider::OPTIONS.len() + 2);
+    for slider in Slider::OPTIONS {
         let focused = editing && slider == editor.focus;
         let turbo = slider == Slider::Bitrate && editor.draft.bitrate.is_turbo();
         let label_color = if focused {
@@ -29,11 +28,28 @@ pub(super) fn rows(
             Color::DarkGray
         };
         let cursor = if focused { "› " } else { "  " };
+        let (index, count) = editor.position(slider);
+        if turbo {
+            let label = format!(" {} ", editor.value(slider));
+            let suffix = live_auto_kbps.map(|kbps| format!(" · {kbps} kbps"));
+            let [top, middle, bottom] = render_turbo_box(
+                cursor,
+                slider.label(),
+                label_color,
+                &label,
+                suffix.as_deref(),
+                index,
+                count,
+                value_width,
+                phase_secs,
+            );
+            lines.extend([top, middle, bottom]);
+            continue;
+        }
         let mut spans = vec![
             Span::raw(cursor).fg(label_color),
             Span::raw(format!("{:<LABEL_WIDTH$}", slider.label())).fg(label_color),
         ];
-        let (index, count) = editor.position(slider);
         if count <= 1 {
             let value = Span::raw(editor.value(slider)).bold();
             spans.push(if focused { value.fg(ACCENT) } else { value });
@@ -42,7 +58,7 @@ pub(super) fn rows(
                 Some(kbps) => format!("{} · {kbps} kbps", editor.value(slider)),
                 None => editor.value(slider),
             };
-            render_track(&mut spans, &value, index, count, focused, turbo, value_width);
+            render_track(&mut spans, &value, index, count, focused, value_width);
         } else {
             render_segmented(
                 &mut spans,
@@ -52,8 +68,112 @@ pub(super) fn rows(
                 value_width,
             );
         }
-        Line::from(spans)
-    })
+        lines.push(Line::from(spans));
+    }
+    lines
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "renders the three-row bordered turbo bitrate control in one pass"
+)]
+fn render_turbo_box(
+    cursor: &'static str,
+    slider_label: &'static str,
+    label_color: Color,
+    inner_text: &str,
+    live_suffix: Option<&str>,
+    index: usize,
+    count: usize,
+    value_width: usize,
+    phase_secs: f32,
+) -> [Line<'static>; 3] {
+    let inner_chars: Vec<char> = inner_text.chars().collect();
+    let box_width = inner_chars.len() + 2;
+    let indent = " ".repeat(PREFIX_WIDTH);
+
+    let top_chars = std::iter::once('┌')
+        .chain(std::iter::repeat_n('─', inner_chars.len()))
+        .chain(std::iter::once('┐'));
+    let bottom_chars = std::iter::once('└')
+        .chain(std::iter::repeat_n('─', inner_chars.len()))
+        .chain(std::iter::once('┘'));
+
+    let mut top = vec![Span::raw(indent.clone())];
+    for (col, ch) in top_chars.enumerate() {
+        top.push(turbo_cell(ch, col, 0, box_width, true, phase_secs));
+    }
+
+    let mut middle = vec![
+        Span::raw(cursor).fg(label_color),
+        Span::raw(format!("{slider_label:<LABEL_WIDTH$}")).fg(label_color),
+        turbo_cell('│', 0, 1, box_width, true, phase_secs),
+    ];
+    for (offset, &ch) in inner_chars.iter().enumerate() {
+        middle.push(turbo_cell(ch, offset + 1, 1, box_width, false, phase_secs));
+    }
+    middle.push(turbo_cell('│', box_width - 1, 1, box_width, true, phase_secs));
+
+    let mut used_width = box_width;
+    if let Some(suffix) = live_suffix {
+        used_width += suffix.chars().count();
+        middle.push(Span::raw(suffix.to_owned()).fg(TURBO_ACCENT).bold());
+    }
+    let track_width = value_width.saturating_sub(used_width + 1).min(18);
+    if track_width >= 4 {
+        let knob = index * (track_width - 1) / (count - 1).max(1);
+        middle.extend([
+            Span::raw(" "),
+            Span::raw("━".repeat(knob)).fg(TURBO_TRACK),
+            Span::raw("●").fg(TURBO_TRACK),
+            Span::raw("─".repeat(track_width - knob - 1)).dark_gray(),
+        ]);
+    }
+
+    let mut bottom = vec![Span::raw(indent)];
+    for (col, ch) in bottom_chars.enumerate() {
+        bottom.push(turbo_cell(ch, col, 2, box_width, true, phase_secs));
+    }
+
+    [Line::from(top), Line::from(middle), Line::from(bottom)]
+}
+
+fn turbo_cell(
+    ch: char,
+    col: usize,
+    row: usize,
+    box_width: usize,
+    border: bool,
+    phase_secs: f32,
+) -> Span<'static> {
+    // Diagonal sheen sweeps smoothly from bottom-left toward top-right across the box.
+    let diag = col as f32 + row as f32 * 2.2;
+    let span = box_width as f32 + 14.0;
+    let sweep = -5.0 + (phase_secs * 0.55).fract() * span;
+    let delta = diag - sweep;
+    let sheen = (-delta * delta / 5.0).exp();
+    let ambient = ((col as f32 / box_width.max(1) as f32) * std::f32::consts::PI).sin() * 0.12;
+    let intensity = (0.18 + ambient + sheen * 0.82).clamp(0.0, 1.0);
+
+    let bg = lerp_rgb((66, 22, 146), (176, 108, 255), intensity);
+    let fg = if border {
+        lerp_rgb((186, 134, 255), (255, 255, 255), sheen)
+    } else {
+        Color::White
+    };
+    let span = Span::raw(ch.to_string()).fg(fg).bg(bg);
+    if border { span } else { span.bold() }
+}
+
+fn lerp_rgb(start: (u8, u8, u8), end: (u8, u8, u8), factor: f32) -> Color {
+    let mix = |from: u8, to: u8| {
+        (f32::from(from) + (f32::from(to) - f32::from(from)) * factor).round() as u8
+    };
+    Color::Rgb(
+        mix(start.0, end.0),
+        mix(start.1, end.1),
+        mix(start.2, end.2),
+    )
 }
 
 fn render_segmented(
@@ -105,7 +225,6 @@ fn render_track(
     index: usize,
     count: usize,
     focused: bool,
-    turbo: bool,
     value_width: usize,
 ) {
     let display = if value.len() < 9 {
@@ -115,22 +234,14 @@ fn render_track(
     };
     let text_width = display.chars().count();
     let value_span = Span::raw(display).bold();
-    spans.push(if turbo {
-        value_span.fg(Color::White)
-    } else if focused {
+    spans.push(if focused {
         value_span.fg(ACCENT)
     } else {
         value_span
     });
     let track_width = value_width.saturating_sub(text_width + 1).min(18);
     if track_width >= 4 {
-        let active_color = if turbo {
-            TURBO_TRACK
-        } else if focused {
-            ACCENT
-        } else {
-            Color::Gray
-        };
+        let active_color = if focused { ACCENT } else { Color::Gray };
         let knob = index * (track_width - 1) / (count - 1).max(1);
         spans.extend([
             Span::raw(" "),
@@ -139,79 +250,6 @@ fn render_track(
             Span::raw("─".repeat(track_width - knob - 1)).dark_gray(),
         ]);
     }
-}
-
-pub(super) fn render_turbo_aura(buffer: &mut Buffer, inner: Rect, bitrate_y: u16, phase_secs: f32) {
-    if inner.width <= PREFIX_WIDTH as u16 || inner.height == 0 {
-        return;
-    }
-    let start_x = inner.x + PREFIX_WIDTH as u16;
-    let span_w = inner.right().saturating_sub(start_x).min(38);
-    if span_w < 4 {
-        return;
-    }
-    let cx = f32::from(start_x) + f32::from(span_w) * 0.50;
-    let cy = f32::from(bitrate_y);
-    let rx = (f32::from(span_w) * 0.58).max(9.0);
-    let ry = 2.6_f32;
-    let y_min = bitrate_y.saturating_sub(2).max(inner.y);
-    let y_max = (bitrate_y + 2).min(inner.bottom().saturating_sub(1));
-    let x_min = start_x.saturating_sub(3).max(inner.x);
-    let x_max = inner.right().saturating_sub(1);
-
-    for y in y_min..=y_max {
-        let dy = (f32::from(y) - cy) / ry;
-        for x in x_min..=x_max {
-            let dx = (f32::from(x) - cx) / rx;
-            let dist = (dx * dx + dy * dy).sqrt();
-            let edge = 0.16 * (dy * 3.4 + phase_secs * 2.0).sin()
-                + 0.12 * (dx * 3.8 - phase_secs * 1.5).cos();
-            let mask = 1.0 - dist + edge;
-            if mask <= 0.12 {
-                continue;
-            }
-            let ring = (dist * 5.5 - phase_secs * 3.2).sin() * 0.5 + 0.5;
-            let drift = (dx * 2.6 + phase_secs * 1.3).sin()
-                * (dy * 2.9 - phase_secs * 1.1).cos()
-                * 0.5
-                + 0.5;
-            let shimmer = 0.62 * ring + 0.38 * drift;
-            let stepped = ((mask.min(1.0) * (0.48 + 0.52 * shimmer)) * 7.0).round() / 7.0;
-            let bg = turbo_color(stepped);
-            let cell = &mut buffer[(x, y)];
-            if cell.bg == Color::Reset {
-                cell.set_bg(bg);
-                match cell.fg {
-                    Color::DarkGray => {
-                        cell.set_fg(TURBO_DIM_FG);
-                    }
-                    Color::Reset | Color::Gray => {
-                        cell.set_fg(Color::White);
-                    }
-                    _ => {}
-                }
-            }
-        }
-    }
-}
-
-fn turbo_color(intensity: f32) -> Color {
-    const STOPS: [(u8, u8, u8); 5] = [
-        (38, 14, 92),
-        (72, 22, 152),
-        (108, 40, 214),
-        (138, 66, 245),
-        (166, 98, 255),
-    ];
-    let scaled = intensity.clamp(0.0, 1.0) * (STOPS.len() - 1) as f32;
-    let index = (scaled.floor() as usize).min(STOPS.len() - 2);
-    let frac = scaled - index as f32;
-    let (r0, g0, b0) = STOPS[index];
-    let (r1, g1, b1) = STOPS[index + 1];
-    let lerp = |start: u8, end: u8| {
-        (f32::from(start) + (f32::from(end) - f32::from(start)) * frac).round() as u8
-    };
-    Color::Rgb(lerp(r0, r1), lerp(g0, g1), lerp(b0, b1))
 }
 
 #[cfg(test)]
@@ -225,7 +263,7 @@ mod tests {
         playback::StreamConfig,
     };
 
-    fn bitrate_line(bitrate: BitrateMode) -> String {
+    fn render_rows(bitrate: BitrateMode, phase_secs: f32) -> Vec<Line<'static>> {
         let editor = SettingsEditor::new(
             StreamConfig {
                 bitrate,
@@ -234,32 +272,38 @@ mod tests {
             vec![SampleRate::Hz48000],
             vec![ChannelMode::Stereo],
         );
-        rows(&editor, false, None, 60)[2].to_string()
+        rows(&editor, false, None, 60, phase_secs)
     }
 
     #[test]
-    fn auto_bitrate_labels_and_turbo_aura_cover_hq_and_animate() {
-        assert!(bitrate_line(BitrateMode::Auto).contains("Auto ≤ 990"));
-        assert!(bitrate_line(BitrateMode::AutoMax(Bitrate::SQ)).contains("Auto ≤ 660"));
-        assert!(bitrate_line(BitrateMode::AutoMax(Bitrate::MQ)).contains("Auto ≤ 330"));
-        assert!(BitrateMode::Auto.is_turbo());
-        assert!(!BitrateMode::AutoMax(Bitrate::SQ).is_turbo());
-        assert!(!BitrateMode::AutoMax(Bitrate::MQ).is_turbo());
+    fn turbo_mode_wraps_990_in_a_purple_box_with_diagonal_sheen() {
+        let t0 = render_rows(BitrateMode::Auto, 0.2);
+        let t1 = render_rows(BitrateMode::Auto, 0.7);
+        assert_eq!(t0.len(), Slider::OPTIONS.len() + 2);
+        assert!(t0[2].to_string().contains('┌'));
+        assert!(t0[3].to_string().contains("│ Auto ≤ 990 │"));
+        assert!(t0[4].to_string().contains('└'));
 
-        let inner = Rect::new(2, 1, 56, 7);
-        let mut t0 = Buffer::empty(Rect::new(0, 0, 60, 10));
-        let mut t1 = Buffer::empty(Rect::new(0, 0, 60, 10));
-        render_turbo_aura(&mut t0, inner, 3, 0.0);
-        render_turbo_aura(&mut t1, inner, 3, 0.45);
+        let purple_bgs = |line: &Line<'static>| -> Vec<Option<Color>> {
+            line.spans
+                .iter()
+                .filter_map(|span| span.style.bg)
+                .map(Some)
+                .collect()
+        };
+        let bgs0 = purple_bgs(&t0[3]);
+        let bgs1 = purple_bgs(&t1[3]);
+        assert!(bgs0.len() >= 12);
+        assert!(bgs0.iter().all(|bg| {
+            matches!(bg, Some(Color::Rgb(red, green, blue)) if blue > red && red > green)
+        }));
+        assert_ne!(bgs0, bgs1, "expected diagonal sheen to move across frames");
 
-        let painted = (inner.x..inner.right())
-            .filter(|&x| matches!(t0[(x, 3)].bg, Color::Rgb(red, green, blue) if blue > red && red > green))
-            .count();
-        assert!(painted >= 12, "expected violet aura across the 990 region");
-        assert_eq!(t0[(inner.x + 2, 3)].bg, Color::Reset);
-        assert!(
-            (inner.x..inner.right()).any(|x| t0[(x, 3)].bg != t1[(x, 3)].bg),
-            "expected aura colors to animate across frames"
-        );
+        let sq = render_rows(BitrateMode::AutoMax(Bitrate::SQ), 0.2);
+        assert_eq!(sq.len(), Slider::OPTIONS.len());
+        assert!(sq[2].to_string().contains("Auto ≤ 660"));
+        let mq = render_rows(BitrateMode::AutoMax(Bitrate::MQ), 0.2);
+        assert_eq!(mq.len(), Slider::OPTIONS.len());
+        assert!(mq[2].to_string().contains("Auto ≤ 330"));
     }
 }

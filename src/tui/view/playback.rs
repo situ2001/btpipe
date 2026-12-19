@@ -90,7 +90,13 @@ pub(super) fn render(frame: &mut Frame, area: Rect, app: &App) {
                 .flatten()
         });
     let inner_width = area.width.saturating_sub(4);
-    lines.extend(settings::rows(sliders, editing, live_auto_kbps, inner_width));
+    lines.extend(settings::rows(
+        sliders,
+        editing,
+        live_auto_kbps,
+        inner_width,
+        app.animation_secs(),
+    ));
 
     if let Some(active) = &app.active {
         if active.applying_settings {
@@ -149,32 +155,12 @@ pub(super) fn render(frame: &mut Frame, area: Rect, app: &App) {
     }
 
     let (title, border_color) = panel_chrome(app);
-    let block = padded_panel(title).border_style(Style::new().fg(border_color));
-    let inner = block.inner(area);
-    let turbo = sliders.draft.bitrate.is_turbo();
     frame.render_widget(
         Paragraph::new(lines)
             .wrap(Wrap { trim: false })
-            .block(block),
+            .block(padded_panel(title).border_style(Style::new().fg(border_color))),
         area,
     );
-    if turbo && let Some(bitrate_y) = find_bitrate_row(frame.buffer_mut(), inner) {
-        settings::render_turbo_aura(frame.buffer_mut(), inner, bitrate_y, app.animation_secs());
-    }
-}
-
-fn find_bitrate_row(buffer: &ratatui::buffer::Buffer, inner: Rect) -> Option<u16> {
-    const LABEL: &str = "Bitrate";
-    let start_x = inner.x.saturating_add(2);
-    if usize::from(inner.right().saturating_sub(start_x)) < LABEL.len() {
-        return None;
-    }
-    (inner.y..inner.bottom()).find(|&y| {
-        LABEL
-            .bytes()
-            .enumerate()
-            .all(|(offset, byte)| buffer[(start_x + offset as u16, y)].symbol().as_bytes() == [byte])
-    })
 }
 
 fn panel_chrome(app: &App) -> (&'static str, Color) {
