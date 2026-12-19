@@ -96,18 +96,20 @@ pub struct Bitrate {
 }
 
 impl Bitrate {
+    pub const HQ: Self = Self::preset(990, 0);
     pub const SQ: Self = Self::preset(660, 1);
     pub const Q0: Self = Self::preset(492, 3);
+    const MQ: Self = Self::preset(330, 2);
     pub const DEFAULT: Self = Self::SQ;
 
     // EQMIDs in ldacBT.h and ldacBT_ex.h, ordered by the vendored preset table.
     // These bitrates are for 48 kHz stereo.
     const PRESETS: [Self; 13] = [
-        Self::preset(990, 0), // HQ
+        Self::HQ,
         Self::SQ,
         Self::Q0,              // Q0
         Self::preset(396, 4),  // Q1
-        Self::preset(330, 2),  // MQ
+        Self::MQ,
         Self::preset(282, 5),  // Q2
         Self::preset(246, 6),  // Q3
         Self::preset(216, 7),  // Q4

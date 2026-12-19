@@ -41,7 +41,7 @@ Grant Bluetooth access if macOS prompts (and System Audio Recording access when 
 
 ```text
 macOS audio (Core Audio HAL or Process Tap)
-  → optional BS2B crossfeed → AOSP libldac encoder + ABR
+  → optional BS2B crossfeed → AOSP libldac encoder + Rust ABR
   → AVDTP signaling & L2CAP media stream (IOBluetooth / Classic XPC)
   → paired LDAC headset
 ```

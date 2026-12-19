@@ -15,7 +15,6 @@ include = [
     "/scripts/build-hal.sh",
     "/src",
     "/vendor/libldac-fixed-presets.patch",
-    "/vendor/libldac/abr",
     "/vendor/libldac/inc",
     "/vendor/libldac/LICENSE",
     "/vendor/libldac/NOTICE",

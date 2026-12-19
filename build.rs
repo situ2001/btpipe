@@ -49,7 +49,8 @@ fn build_ldac() -> Result<(), Box<dyn Error>> {
     const LIBLDAC: &str = "vendor/libldac";
     const FIXED_PRESETS_PATCH: &str = "vendor/libldac-fixed-presets.patch";
 
-    println!("cargo:rerun-if-changed={LIBLDAC}");
+    println!("cargo:rerun-if-changed={LIBLDAC}/inc");
+    println!("cargo:rerun-if-changed={LIBLDAC}/src");
     println!("cargo:rerun-if-changed={FIXED_PRESETS_PATCH}");
 
     let upstream = Path::new(LIBLDAC);
@@ -76,11 +77,9 @@ fn build_ldac() -> Result<(), Box<dyn Error>> {
 
     cc::Build::new()
         .include(upstream.join("inc"))
-        .include(upstream.join("abr/inc"))
         .include(&source)
         .file(source.join("ldaclib.c"))
         .file(unit)
-        .file(upstream.join("abr/src/ldacBT_abr.c"))
         .warnings(false)
         .opt_level(2)
         .compile("ldac_encoder");
