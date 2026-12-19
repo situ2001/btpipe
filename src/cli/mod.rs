@@ -62,8 +62,8 @@ enum Command {
         /// PCM format at the LDAC encoder input
         #[arg(long, value_enum, default_value = "float32")]
         bit_depth: BitDepth,
-        /// Fixed LDAC bitrate in kbps, auto, or auto:<min-kbps>
-        #[arg(long, value_name = "kbps|auto[:min]", default_value = "auto")]
+        /// Fixed LDAC bitrate in kbps, auto, auto:<min-kbps>, or auto-max:<max-kbps>
+        #[arg(long, value_name = "kbps|auto[:min]|auto-max:<max>", default_value = "auto")]
         bitrate: BitrateArg,
         /// LDAC channel mode
         #[arg(long, value_enum, default_value = "stereo")]
@@ -210,6 +210,7 @@ fn bitrate_choices(rate: SampleRate) -> String {
 enum BitrateArg {
     Auto,
     AutoMin(u32),
+    AutoMax(u32),
     Fixed(u32),
 }
 
@@ -227,6 +228,14 @@ impl FromStr for BitrateArg {
                 .any(|rate| Self::AutoMin(kbps).for_rate(rate).is_ok())
         {
             return Ok(Self::AutoMin(kbps));
+        }
+        if let Some(ceiling) = value.strip_prefix("auto-max:")
+            && let Ok(kbps) = ceiling.parse()
+            && SampleRate::OPTIONS
+                .into_iter()
+                .any(|rate| Self::AutoMax(kbps).for_rate(rate).is_ok())
+        {
+            return Ok(Self::AutoMax(kbps));
         }
         if let Ok(kbps) = value.parse()
             && SampleRate::OPTIONS
@@ -253,6 +262,25 @@ impl BitrateArg {
                         rate.hz(),
                         Bitrate::Q0.kbps_at(rate),
                         Bitrate::SQ.kbps_at(rate)
+                    )
+                }),
+            Self::AutoMax(kbps) => [Bitrate::MQ, Bitrate::SQ, Bitrate::HQ]
+                .into_iter()
+                .find(|bitrate| bitrate.kbps_at(rate) == kbps)
+                .map(|ceiling| {
+                    if ceiling == Bitrate::HQ {
+                        BitrateMode::Auto
+                    } else {
+                        BitrateMode::AutoMax(ceiling)
+                    }
+                })
+                .ok_or_else(|| {
+                    format!(
+                        "unsupported ABR ceiling {kbps} kbps at {} Hz; choose {}, {}, or {}",
+                        rate.hz(),
+                        Bitrate::MQ.kbps_at(rate),
+                        Bitrate::SQ.kbps_at(rate),
+                        Bitrate::HQ.kbps_at(rate),
                     )
                 }),
             Self::Fixed(kbps) => Bitrate::presets()
@@ -286,6 +314,10 @@ fn print_event(event: Event, waiting: &mut bool) {
                 BitrateMode::AutoMin(floor) => format!(
                     "auto >= {} kbps (starting at {target_kbps} kbps)",
                     floor.kbps_at(config.sample_rate)
+                ),
+                BitrateMode::AutoMax(ceiling) => format!(
+                    "auto <= {} kbps (starting at {target_kbps} kbps)",
+                    ceiling.kbps_at(config.sample_rate)
                 ),
                 BitrateMode::Fixed(_) => format!("{target_kbps} kbps"),
             };
@@ -472,5 +504,22 @@ mod cli_tests {
             panic!("expected an unsupported bitrate to be rejected");
         };
         assert_eq!(error.kind(), ErrorKind::ValueValidation);
+    }
+
+    #[test]
+    fn stream_accepts_auto_max_tiers_and_normalizes_hq_to_auto() {
+        for (raw, rate, expected) in [
+            ("auto-max:330", SampleRate::Hz48000, BitrateMode::AutoMax(Bitrate::MQ)),
+            ("auto-max:660", SampleRate::Hz48000, BitrateMode::AutoMax(Bitrate::SQ)),
+            ("auto-max:990", SampleRate::Hz48000, BitrateMode::Auto),
+            ("auto-max:606", SampleRate::Hz44100, BitrateMode::AutoMax(Bitrate::SQ)),
+        ] {
+            let cli = Cli::try_parse_from(["btpipe", "stream", "--bitrate", raw, "Headset"])
+                .unwrap();
+            let Some(Command::Stream { bitrate, .. }) = cli.command else {
+                panic!("expected stream command");
+            };
+            assert_eq!(bitrate.for_rate(rate).unwrap(), expected);
+        }
     }
 }

@@ -13,6 +13,7 @@ const STEP_TIME: Duration = Duration::from_millis(600);
 
 pub(super) struct Abr {
     floor: Bitrate,
+    ceiling: Bitrate,
     last_completed: Option<Instant>,
     lag: Duration,
     healthy: Duration,
@@ -26,11 +27,10 @@ struct Window {
 }
 
 impl Abr {
-    pub(super) const START_BITRATE: Bitrate = Bitrate::HQ;
-
-    pub(super) fn new(min_bitrate: Option<Bitrate>) -> Self {
+    pub(super) fn new(min_bitrate: Option<Bitrate>, max_bitrate: Bitrate) -> Self {
         Self {
             floor: min_bitrate.unwrap_or(Bitrate::MQ),
+            ceiling: max_bitrate,
             last_completed: None,
             lag: Duration::ZERO,
             healthy: Duration::ZERO,
@@ -95,7 +95,7 @@ impl Abr {
             });
         }
 
-        if current == Self::START_BITRATE {
+        if current.kbps() >= self.ceiling.kbps() {
             return None;
         }
         if load > RECOVERY_LOAD {
@@ -110,7 +110,7 @@ impl Abr {
         self.healthy -= STEP_TIME;
         Bitrate::presets()
             .rev()
-            .find(|preset| preset.kbps() > current.kbps())
+            .find(|preset| preset.kbps() > current.kbps() && preset.kbps() <= self.ceiling.kbps())
     }
 }
 
@@ -140,7 +140,6 @@ mod tests {
             let stream =
                 StreamEncoder::new(895, RATE, ChannelMode::Stereo, BitDepth::Float32, mode)
                     .unwrap();
-            assert_eq!(stream.target_kbps(), 990);
             Self {
                 stream,
                 clock: Instant::now(),
@@ -272,5 +271,28 @@ mod tests {
         link.clock += Duration::from_secs(5);
         assert!(link.play(1000, |_| READY).is_empty());
         assert_eq!(link.play(1500, |_| READY), [990]);
+    }
+
+    #[test]
+    fn auto_max_caps_start_and_recovery_while_preserving_mq_floor() {
+        let mut sq = Link::new(BitrateMode::AutoMax(Bitrate::SQ));
+        assert_eq!(sq.stream.target_kbps(), 660);
+        assert_eq!(sq.send(|_| READY), None);
+        assert_eq!(sq.payload_kbps, 660);
+        assert!(sq.play(3000, |_| READY).is_empty());
+        assert_eq!(sq.payload_kbps, 660);
+
+        let overloaded = |period: Duration| period * 7 / 4;
+        assert_eq!(sq.play(600, overloaded), [492, 396, 330]);
+        assert_eq!(sq.payload_kbps, 330);
+        assert_eq!(sq.play(4000, |_| READY), [396, 492, 660]);
+        assert!(sq.play(3000, |_| READY).is_empty());
+        assert_eq!(sq.payload_kbps, 660);
+
+        let mut mq = Link::new(BitrateMode::AutoMax(Bitrate::MQ));
+        assert_eq!(mq.stream.target_kbps(), 330);
+        assert!(mq.play(1000, overloaded).is_empty());
+        assert!(mq.play(3000, |_| READY).is_empty());
+        assert_eq!(mq.payload_kbps, 330);
     }
 }

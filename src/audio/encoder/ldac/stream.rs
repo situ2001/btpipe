@@ -9,28 +9,35 @@ pub(crate) enum BitrateMode {
     #[default]
     Auto,
     AutoMin(Bitrate),
+    AutoMax(Bitrate),
 }
 
 impl BitrateMode {
     pub(crate) fn is_auto(self) -> bool {
+        matches!(self, Self::Auto | Self::AutoMin(_) | Self::AutoMax(_))
+    }
+
+    pub(crate) fn is_turbo(self) -> bool {
         matches!(self, Self::Auto | Self::AutoMin(_))
+            || matches!(self, Self::AutoMax(ceiling) if ceiling == Bitrate::HQ)
     }
 
     pub(crate) fn label(self, rate: SampleRate) -> String {
         match self {
-            Self::Auto => "Auto".to_owned(),
+            Self::Auto => format!("Auto ≤ {}", Bitrate::HQ.kbps_at(rate)),
+            Self::AutoMax(ceiling) => format!("Auto ≤ {}", ceiling.kbps_at(rate)),
             Self::AutoMin(floor) => format!("Auto ≥ {}", floor.kbps_at(rate)),
             Self::Fixed(bitrate) => format!("{} kbps", bitrate.kbps_at(rate)),
         }
     }
 
     fn start(self) -> (Bitrate, Option<Abr>) {
-        let floor = match self {
-            Self::Fixed(bitrate) => return (bitrate, None),
-            Self::Auto => None,
-            Self::AutoMin(floor) => Some(floor),
-        };
-        (Abr::START_BITRATE, Some(Abr::new(floor)))
+        match self {
+            Self::Fixed(bitrate) => (bitrate, None),
+            Self::Auto => (Bitrate::HQ, Some(Abr::new(None, Bitrate::HQ))),
+            Self::AutoMin(floor) => (Bitrate::HQ, Some(Abr::new(Some(floor), Bitrate::HQ))),
+            Self::AutoMax(ceiling) => (ceiling, Some(Abr::new(None, ceiling))),
+        }
     }
 }
 

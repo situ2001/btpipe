@@ -7,6 +7,8 @@ use ratatui::{
 
 const LABEL_WIDTH: usize = 12;
 const PREFIX_WIDTH: usize = 2 + LABEL_WIDTH;
+const TURBO: Color = Color::Yellow;
+const TURBO_BADGE: &str = " TURBO ";
 
 pub(super) fn rows(
     editor: &SettingsEditor,
@@ -17,7 +19,12 @@ pub(super) fn rows(
     let value_width = usize::from(inner_width).saturating_sub(PREFIX_WIDTH);
     Slider::OPTIONS.map(|slider| {
         let focused = editing && slider == editor.focus;
-        let label_color = if focused { ACCENT } else { Color::DarkGray };
+        let turbo = slider == Slider::Bitrate && editor.draft.bitrate.is_turbo();
+        let label_color = if focused {
+            if turbo { TURBO } else { ACCENT }
+        } else {
+            Color::DarkGray
+        };
         let cursor = if focused { "› " } else { "  " };
         let mut spans = vec![
             Span::raw(cursor).fg(label_color),
@@ -32,7 +39,7 @@ pub(super) fn rows(
                 Some(kbps) => format!("{} · {kbps} kbps", editor.value(slider)),
                 None => editor.value(slider),
             };
-            render_track(&mut spans, &value, index, count, focused, value_width);
+            render_track(&mut spans, &value, index, count, focused, turbo, value_width);
         } else {
             render_segmented(
                 &mut spans,
@@ -95,6 +102,7 @@ fn render_track(
     index: usize,
     count: usize,
     focused: bool,
+    turbo: bool,
     value_width: usize,
 ) {
     let display = if value.len() < 9 {
@@ -102,16 +110,31 @@ fn render_track(
     } else {
         value.to_owned()
     };
-    let text_width = display.chars().count();
+    let mut text_width = display.chars().count();
     let value_span = Span::raw(display).bold();
-    spans.push(if focused {
+    spans.push(if turbo {
+        value_span.fg(TURBO)
+    } else if focused {
         value_span.fg(ACCENT)
     } else {
         value_span
     });
+    if turbo {
+        spans.extend([
+            Span::raw(" "),
+            Span::raw(TURBO_BADGE).fg(Color::Black).bg(TURBO).bold(),
+        ]);
+        text_width += 1 + TURBO_BADGE.len();
+    }
     let track_width = value_width.saturating_sub(text_width + 1).min(18);
     if track_width >= 4 {
-        let active_color = if focused { ACCENT } else { Color::Gray };
+        let active_color = if turbo {
+            TURBO
+        } else if focused {
+            ACCENT
+        } else {
+            Color::Gray
+        };
         let knob = index * (track_width - 1) / (count - 1).max(1);
         spans.extend([
             Span::raw(" "),
@@ -119,5 +142,41 @@ fn render_track(
             Span::raw("●").fg(active_color),
             Span::raw("─".repeat(track_width - knob - 1)).dark_gray(),
         ]);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        audio::{
+            encoder::ldac::{Bitrate, BitrateMode, ChannelMode},
+            pcm::SampleRate,
+        },
+        playback::StreamConfig,
+    };
+
+    fn bitrate_line(bitrate: BitrateMode) -> String {
+        let editor = SettingsEditor::new(
+            StreamConfig {
+                bitrate,
+                ..StreamConfig::default()
+            },
+            vec![SampleRate::Hz48000],
+            vec![ChannelMode::Stereo],
+        );
+        rows(&editor, false, None, 60)[2].to_string()
+    }
+
+    #[test]
+    fn turbo_badge_appears_only_when_auto_ceiling_is_hq() {
+        assert!(bitrate_line(BitrateMode::Auto).contains("Auto ≤ 990"));
+        assert!(bitrate_line(BitrateMode::Auto).contains("TURBO"));
+        let sq = bitrate_line(BitrateMode::AutoMax(Bitrate::SQ));
+        assert!(sq.contains("Auto ≤ 660"));
+        assert!(!sq.contains("TURBO"));
+        let mq = bitrate_line(BitrateMode::AutoMax(Bitrate::MQ));
+        assert!(mq.contains("Auto ≤ 330"));
+        assert!(!mq.contains("TURBO"));
     }
 }

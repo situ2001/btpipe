@@ -73,6 +73,9 @@ impl Worker {
                 BitrateMode::AutoMin(floor) => {
                     format!("auto:{}", floor.kbps_at(options.stream.sample_rate))
                 }
+                BitrateMode::AutoMax(ceiling) => {
+                    format!("auto-max:{}", ceiling.kbps_at(options.stream.sample_rate))
+                }
                 BitrateMode::Fixed(bitrate) => {
                     bitrate.kbps_at(options.stream.sample_rate).to_string()
                 }

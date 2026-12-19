@@ -45,6 +45,8 @@ pub(super) struct SettingsEditor {
 
 fn bitrates() -> impl Iterator<Item = BitrateMode> {
     [
+        BitrateMode::AutoMax(Bitrate::MQ),
+        BitrateMode::AutoMax(Bitrate::SQ),
         BitrateMode::Auto,
         BitrateMode::AutoMin(Bitrate::Q0),
         BitrateMode::AutoMin(Bitrate::SQ),

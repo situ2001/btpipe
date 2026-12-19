@@ -127,8 +127,13 @@ mod tests {
             bitrate: BitrateMode::AutoMin(Bitrate::SQ),
             ..StreamConfig::default()
         };
+        let capped = StreamConfig {
+            bitrate: BitrateMode::AutoMax(Bitrate::SQ),
+            ..StreamConfig::default()
+        };
         profiles.insert("AA-BB-CC-DD-EE-01".to_owned(), high_res);
         profiles.insert("AA-BB-CC-DD-EE-02".to_owned(), compact);
+        profiles.insert("AA-BB-CC-DD-EE-03".to_owned(), capped);
 
         let Some(json) = encode_profiles(&profiles) else {
             panic!("profiles should serialize to JSON");
