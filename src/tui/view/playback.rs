@@ -90,13 +90,7 @@ pub(super) fn render(frame: &mut Frame, area: Rect, app: &App) {
                 .flatten()
         });
     let inner_width = area.width.saturating_sub(4);
-    lines.extend(settings::rows(
-        sliders,
-        editing,
-        live_auto_kbps,
-        inner_width,
-        app.animation_secs(),
-    ));
+    lines.extend(settings::rows(sliders, editing, live_auto_kbps, inner_width));
 
     if let Some(active) = &app.active {
         if active.applying_settings {
