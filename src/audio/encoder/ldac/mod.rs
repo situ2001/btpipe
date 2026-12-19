@@ -100,6 +100,7 @@ impl Bitrate {
     pub const SQ: Self = Self::preset(660, 1);
     pub(super) const Q0: Self = Self::preset(492, 3);
     pub const MQ: Self = Self::preset(330, 2);
+    pub const TIERS: [Self; 3] = [Self::MQ, Self::SQ, Self::HQ];
     pub const DEFAULT: Self = Self::SQ;
 
     // EQMIDs in ldacBT.h and ldacBT_ex.h, ordered by the vendored preset table.

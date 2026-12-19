@@ -43,14 +43,17 @@ pub(super) struct SettingsEditor {
     channel_modes: Vec<ChannelMode>,
 }
 
+const BITRATE_MODES: [BitrateMode; 6] = [
+    BitrateMode::AutoMax(Bitrate::MQ),
+    BitrateMode::AutoMax(Bitrate::SQ),
+    BitrateMode::Auto,
+    BitrateMode::Fixed(Bitrate::MQ),
+    BitrateMode::Fixed(Bitrate::SQ),
+    BitrateMode::Fixed(Bitrate::HQ),
+];
+
 fn bitrates() -> impl Iterator<Item = BitrateMode> {
-    [
-        BitrateMode::AutoMax(Bitrate::MQ),
-        BitrateMode::AutoMax(Bitrate::SQ),
-        BitrateMode::Auto,
-    ]
-    .into_iter()
-    .chain(Bitrate::presets().rev().map(BitrateMode::Fixed))
+    BITRATE_MODES.into_iter()
 }
 
 fn position<T: PartialEq>(mut options: impl Iterator<Item = T>, current: &T) -> usize {
@@ -79,6 +82,9 @@ impl SettingsEditor {
         }
         if !channel_modes.contains(&draft.channel_mode) {
             draft.channel_mode = channel_modes[0];
+        }
+        if !BITRATE_MODES.contains(&draft.bitrate) {
+            draft.bitrate = BitrateMode::Auto;
         }
         Self {
             draft,

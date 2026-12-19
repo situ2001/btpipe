@@ -200,7 +200,8 @@ fn execute(command: Command, tui_worker: bool, report: &mut dyn FnMut(Event)) ->
 }
 
 fn bitrate_choices(rate: SampleRate) -> String {
-    Bitrate::presets()
+    Bitrate::TIERS
+        .into_iter()
         .map(|bitrate| bitrate.kbps_at(rate).to_string())
         .collect::<Vec<_>>()
         .join(", ")
@@ -243,7 +244,7 @@ impl BitrateArg {
     fn for_rate(self, rate: SampleRate) -> Result<BitrateMode, String> {
         match self {
             Self::Auto => Ok(BitrateMode::Auto),
-            Self::AutoMax(kbps) => [Bitrate::MQ, Bitrate::SQ, Bitrate::HQ]
+            Self::AutoMax(kbps) => Bitrate::TIERS
                 .into_iter()
                 .find(|bitrate| bitrate.kbps_at(rate) == kbps)
                 .map(|ceiling| {
@@ -255,14 +256,13 @@ impl BitrateArg {
                 })
                 .ok_or_else(|| {
                     format!(
-                        "unsupported ABR ceiling {kbps} kbps at {} Hz; choose {}, {}, or {}",
+                        "unsupported ABR ceiling {kbps} kbps at {} Hz; choose {} kbps",
                         rate.hz(),
-                        Bitrate::MQ.kbps_at(rate),
-                        Bitrate::SQ.kbps_at(rate),
-                        Bitrate::HQ.kbps_at(rate),
+                        bitrate_choices(rate),
                     )
                 }),
-            Self::Fixed(kbps) => Bitrate::presets()
+            Self::Fixed(kbps) => Bitrate::TIERS
+                .into_iter()
                 .find(|bitrate| bitrate.kbps_at(rate) == kbps)
                 .map(BitrateMode::Fixed)
                 .ok_or_else(|| {
