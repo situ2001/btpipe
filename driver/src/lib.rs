@@ -385,7 +385,7 @@ unsafe extern "C" fn release(receiver: *mut c_void) -> u32 {
         return 0;
     }
     let Ok(previous) =
-        REF_COUNT.fetch_update(Relaxed, Relaxed, |count| Some(count.saturating_sub(1)))
+        REF_COUNT.try_update(Relaxed, Relaxed, |count| Some(count.saturating_sub(1)))
     else {
         unreachable!("the reference count update always returns a value");
     };
