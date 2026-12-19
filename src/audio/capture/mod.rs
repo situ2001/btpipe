@@ -83,12 +83,16 @@ impl SystemAudio {
             Source::Tap(tap) => tap.set_rate(f64::from(rate.hz()))?,
             Source::Hal(hal) => hal.set_rate(rate, sync_hal_rate)?,
         }
-        self.mark_discontinuity();
-        Ok(())
+        self.mark_discontinuity()
     }
 
-    pub(crate) fn mark_discontinuity(&mut self) {
+    pub(crate) fn mark_discontinuity(&mut self) -> io::Result<()> {
         self.buffer.mark_discontinuity();
+        match &mut self.source {
+            Source::Tap(tap) => tap.discard_buffered(),
+            Source::Hal(hal) => hal.discard_buffered(),
+        }
+        .map_err(|status| status_error("reset PCM converter", status))
     }
 
     /// Collect exactly one encoder block without padding short capture reads.

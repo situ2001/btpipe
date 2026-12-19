@@ -1,6 +1,6 @@
 use super::ACCENT;
 use crate::{
-    audio::encoder::ldac::{Bitrate, BitrateMode},
+    audio::encoder::ldac::Bitrate,
     tui::settings::{SettingsEditor, Slider},
 };
 use ratatui::{
@@ -22,9 +22,7 @@ pub(super) fn rows(
     let value_width = usize::from(inner_width).saturating_sub(PREFIX_WIDTH);
     Slider::OPTIONS.map(|slider| {
         let focused = editing && slider == editor.focus;
-        let at_hq = slider == Slider::Bitrate
-            && (editor.draft.bitrate.is_turbo()
-                || editor.draft.bitrate == BitrateMode::Fixed(Bitrate::HQ));
+        let at_hq = slider == Slider::Bitrate && editor.draft.bitrate.ceiling() == Bitrate::HQ;
         let label_color = if focused {
             if at_hq { HQ_PURPLE_LIGHT } else { ACCENT }
         } else {
@@ -35,30 +33,29 @@ pub(super) fn rows(
             Span::raw(cursor).fg(label_color),
             Span::raw(format!("{:<LABEL_WIDTH$}", slider.label())).fg(label_color),
         ];
-        let (index, count) = editor.position(slider);
-        if count <= 1 {
-            let value = Span::raw(editor.value(slider)).bold();
-            spans.push(if focused { value.fg(ACCENT) } else { value });
-        } else if slider == Slider::Bitrate {
-            let suffix = live_auto_kbps.map(|kbps| format!(" · {kbps} kbps"));
+        if slider == Slider::Bitrate {
             render_bitrate_track(
                 &mut spans,
-                &editor.value(slider),
-                suffix.as_deref(),
-                index,
-                count,
+                editor,
+                live_auto_kbps,
                 focused,
                 at_hq,
                 value_width,
             );
         } else {
-            render_segmented(
-                &mut spans,
-                &editor.choices(slider),
-                index,
-                focused,
-                value_width,
-            );
+            let (index, count) = editor.position(slider);
+            if count <= 1 {
+                let value = Span::raw(editor.value(slider)).bold();
+                spans.push(if focused { value.fg(ACCENT) } else { value });
+            } else {
+                render_segmented(
+                    &mut spans,
+                    &editor.choices(slider),
+                    index,
+                    focused,
+                    value_width,
+                );
+            }
         }
         Line::from(spans)
     })
@@ -71,8 +68,11 @@ fn render_segmented(
     focused: bool,
     value_width: usize,
 ) {
-    let needed: usize =
-        choices.iter().map(String::len).sum::<usize>() + choices.len().saturating_sub(1) * 2;
+    let needed: usize = choices
+        .iter()
+        .map(|value| Span::raw(value).width())
+        .sum::<usize>()
+        + choices.len().saturating_sub(1) * 2;
     if needed <= value_width {
         for (index, choice) in choices.iter().enumerate() {
             if index > 0 {
@@ -107,39 +107,38 @@ fn render_segmented(
     }
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "renders the bitrate pill, live rate suffix, and slider track together"
-)]
 fn render_bitrate_track(
     spans: &mut Vec<Span<'static>>,
-    label: &str,
-    live_suffix: Option<&str>,
-    index: usize,
-    count: usize,
+    editor: &SettingsEditor,
+    live_auto_kbps: Option<u32>,
     focused: bool,
     at_hq: bool,
     value_width: usize,
 ) {
+    let label = editor.value(Slider::Bitrate);
+    let live_suffix = live_auto_kbps.map(|kbps| format!(" · {kbps} kbps"));
     let mut text_width = if at_hq {
-        let pill = format!(" {label} ");
-        let width = pill.chars().count();
-        spans.push(Span::raw(pill).fg(Color::White).bg(HQ_PURPLE).bold());
+        let pill = Span::raw(format!(" {label} "))
+            .fg(Color::White)
+            .bg(HQ_PURPLE)
+            .bold();
+        let width = pill.width();
+        spans.push(pill);
         width
     } else {
-        let display = if label.len() < 9 && live_suffix.is_none() {
+        let display = if live_suffix.is_none() {
             format!("{label:<9}")
         } else {
-            label.to_owned()
+            label
         };
-        let width = display.chars().count();
         let span = Span::raw(display).bold();
+        let width = span.width();
         spans.push(if focused { span.fg(ACCENT) } else { span });
         width
     };
     if let Some(suffix) = live_suffix {
-        text_width += suffix.chars().count();
-        let span = Span::raw(suffix.to_owned()).bold();
+        let span = Span::raw(suffix).bold();
+        text_width += span.width();
         spans.push(if at_hq {
             span.fg(HQ_PURPLE_LIGHT)
         } else if focused {
@@ -157,7 +156,8 @@ fn render_bitrate_track(
         } else {
             Color::Gray
         };
-        let knob = index * (track_width - 1) / (count - 1).max(1);
+        let (index, count) = editor.position(Slider::Bitrate);
+        let knob = index * (track_width - 1) / (count - 1);
         spans.extend([
             Span::raw(" "),
             Span::raw("━".repeat(knob)).fg(active_color),
@@ -171,7 +171,10 @@ fn render_bitrate_track(
 mod tests {
     use super::*;
     use crate::{
-        audio::{encoder::ldac::ChannelMode, pcm::SampleRate},
+        audio::{
+            encoder::ldac::{BitrateMode, ChannelMode},
+            pcm::SampleRate,
+        },
         playback::StreamConfig,
     };
 
@@ -193,15 +196,18 @@ mod tests {
         assert_eq!(hq.spans[2].content, " Auto ≤ 990 ");
         assert_eq!(hq.spans[2].style.bg, Some(HQ_PURPLE));
 
+        let fixed_hq = bitrate_row(BitrateMode::Fixed(Bitrate::HQ), None);
+        assert_eq!(fixed_hq.spans[2].style.bg, Some(HQ_PURPLE));
+
         let stepped_down = bitrate_row(BitrateMode::Auto, Some(660));
         assert_eq!(stepped_down.spans[2].style.bg, Some(HQ_PURPLE));
 
-        let sq = bitrate_row(BitrateMode::AutoMax(Bitrate::SQ), None);
+        let sq = bitrate_row(BitrateMode::AutoSq, None);
         assert_eq!(sq.spans[2].content, "Auto ≤ 660");
         assert_eq!(sq.spans[2].style.bg, None);
 
-        let mq = bitrate_row(BitrateMode::AutoMax(Bitrate::MQ), None);
-        assert_eq!(mq.spans[2].content, "Auto ≤ 330");
+        let mq = bitrate_row(BitrateMode::Fixed(Bitrate::MQ), None);
+        assert_eq!(mq.spans[2].content, "330 kbps ");
         assert_eq!(mq.spans[2].style.bg, None);
     }
 }

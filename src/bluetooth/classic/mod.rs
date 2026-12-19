@@ -33,6 +33,17 @@ pub(super) enum Role {
 }
 
 impl Role {
+    fn takeover(&self) -> bool {
+        matches!(self, Self::Signaling { takeover: true })
+    }
+
+    fn configure(&self, stream: &UnixStream) -> io::Result<()> {
+        match self {
+            Self::Avrcp(_) => stream.set_nonblocking(true),
+            Self::Media | Self::Signaling { .. } => stream.set_write_timeout(Some(REQUEST_TIMEOUT)),
+        }
+    }
+
     fn check_stop(&self) -> io::Result<()> {
         if let Self::Avrcp(stopping) = self
             && stopping.load(Ordering::Acquire)
@@ -41,6 +52,12 @@ impl Role {
         }
         stream_wake::check_stop()
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum SignalWrite {
+    Normal,
+    Teardown,
 }
 
 pub(super) struct Channel {
@@ -70,42 +87,15 @@ impl Channel {
     }
 
     pub(super) fn send(&self, packet: &[u8]) -> io::Result<()> {
-        if matches!(self.socket.role, Role::Signaling { .. }) {
-            // Even after stop, give CLOSE or ABORT a chance to leave immediately.
-            let deadline = Instant::now() + REQUEST_TIMEOUT;
-            while !self.try_send_ready(packet)? {
-                let remaining = deadline.saturating_duration_since(Instant::now());
-                if remaining.is_zero() {
-                    return Err(io::ErrorKind::TimedOut.into());
-                }
-                self.socket.wait_writable(remaining)?;
-            }
-            return Ok(());
-        }
         self.socket.send(packet)
     }
 
+    pub(super) fn send_signal(&self, packet: &[u8], mode: SignalWrite) -> io::Result<()> {
+        self.socket.send_signal(packet, mode)
+    }
+
     pub(super) fn try_send_ready(&self, packet: &[u8]) -> io::Result<bool> {
-        if !socket::is_writable(self.socket.stream.as_fd())? {
-            return Ok(false);
-        }
-        match socket::write_ready(self.socket.stream.as_fd(), packet) {
-            Ok(count) if count == packet.len() => Ok(true),
-            // A second write would be forwarded as a different SDU.
-            Ok(_) => Err(io::Error::new(
-                io::ErrorKind::WriteZero,
-                "partial Classic signaling write",
-            )),
-            Err(error)
-                if matches!(
-                    error.kind(),
-                    io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
-                ) =>
-            {
-                Ok(false)
-            }
-            Err(error) => Err(error),
-        }
+        self.socket.try_send_ready(packet)
     }
 
     pub(super) fn read(&self, buffer: &mut [u8], timeout: Option<Duration>) -> io::Result<usize> {
@@ -137,8 +127,8 @@ struct PacketSocket {
 }
 
 pub(super) enum MediaReady {
-    Empty,
-    Pending,
+    Writable,
+    Busy,
     Stop,
 }
 
@@ -180,6 +170,57 @@ pub(super) struct MediaSubmission {
 }
 
 impl PacketSocket {
+    fn send_signal(&self, packet: &[u8], mode: SignalWrite) -> io::Result<()> {
+        let mut deadline = Instant::now() + REQUEST_TIMEOUT;
+        while !self.try_send_ready(packet)? {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(io::ErrorKind::TimedOut.into());
+            }
+            match self.wait_writable(remaining) {
+                Err(error)
+                    if mode == SignalWrite::Teardown
+                        && error.kind() == io::ErrorKind::Interrupted =>
+                {
+                    // Once stopped, give the preceding SDU one cancellation
+                    // interval to drain. Reconfiguration keeps its normal timeout.
+                    let now = Instant::now();
+                    deadline = deadline.min(now + stream_wake::STOP_CHECK_INTERVAL);
+                    socket::wait_writable(
+                        self.stream.as_fd(),
+                        deadline.saturating_duration_since(now),
+                        || Ok(()),
+                    )?;
+                }
+                result => result?,
+            }
+        }
+        Ok(())
+    }
+
+    fn try_send_ready(&self, packet: &[u8]) -> io::Result<bool> {
+        if !socket::is_writable(self.stream.as_fd())? {
+            return Ok(false);
+        }
+        match socket::write_ready(self.stream.as_fd(), packet) {
+            Ok(count) if count == packet.len() => Ok(true),
+            // A second write would be forwarded as a different SDU.
+            Ok(_) => Err(io::Error::new(
+                io::ErrorKind::WriteZero,
+                "partial Classic signaling write",
+            )),
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+                ) =>
+            {
+                Ok(false)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
     // Wait can also service capture, stop, and signaling. Only readiness for
     // the configured empty queue permits a write.
     fn send_live(
@@ -198,8 +239,8 @@ impl PacketSocket {
                     probe: !gate_missed,
                 })? {
                     MediaReady::Stop => return Ok(false),
-                    MediaReady::Pending => gate_missed = true,
-                    MediaReady::Empty => match self.write_packet(packet) {
+                    MediaReady::Busy => gate_missed = true,
+                    MediaReady::Writable => match self.write_packet(packet) {
                         Ok(()) => return Ok(true),
                         Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
                             gate_missed = true
@@ -214,21 +255,14 @@ impl PacketSocket {
     }
 
     fn read(&self, buffer: &mut [u8], timeout: Option<Duration>) -> io::Result<usize> {
-        if let Some(timeout) = timeout {
-            if timeout.is_zero() {
-                return socket::read_ready(self.stream.as_fd(), buffer);
-            }
-            self.stream.set_read_timeout(Some(timeout))?;
+        match timeout {
+            Some(timeout) => socket::read_timeout(self.stream.as_fd(), buffer, timeout),
+            None => (&self.stream).read(buffer),
         }
-        (&self.stream).read(buffer)
     }
 
     fn configure(&self, mtu: u16) -> io::Result<()> {
-        if matches!(self.role, Role::Avrcp(_)) {
-            self.stream.set_nonblocking(true)?;
-        } else {
-            self.stream.set_write_timeout(Some(REQUEST_TIMEOUT))?;
-        }
+        self.role.configure(&self.stream)?;
         socket::configure_queue(self.stream.as_fd(), mtu).map_err(|error| {
             io::Error::new(
                 error.kind(),
@@ -238,25 +272,11 @@ impl PacketSocket {
     }
 
     fn wait_writable(&self, timeout: Duration) -> io::Result<()> {
-        socket::wait_writable(self.stream.as_fd(), timeout, &self.role)
+        socket::wait_writable(self.stream.as_fd(), timeout, || self.role.check_stop())
     }
 
     fn send(&self, packet: &[u8]) -> io::Result<()> {
-        if matches!(self.role, Role::Media) {
-            let started = tracing::enabled!(tracing::Level::TRACE).then(Instant::now);
-            let ready = self.wait_writable(REQUEST_TIMEOUT);
-            if let Some(started) = started {
-                tracing::trace!(
-                    elapsed_us = started.elapsed().as_micros(),
-                    ok = ready.is_ok(),
-                    "Classic media socket writable wait"
-                );
-            }
-            ready?;
-        }
-        if matches!(self.role, Role::Avrcp(_)) {
-            self.wait_writable(REQUEST_TIMEOUT)?;
-        }
+        self.wait_writable(REQUEST_TIMEOUT)?;
         self.write_packet(packet)
     }
 
@@ -319,7 +339,7 @@ mod tests {
                     signal.read_exact(&mut command)?;
                     signal.write_all(&command)?;
                     notify.write_all(b"S")?;
-                    Ok(MediaReady::Pending)
+                    Ok(MediaReady::Busy)
                 }
                 WAKE => {
                     let mut stop = [0];
@@ -377,11 +397,11 @@ mod tests {
                     timeout,
                 )?;
                 if ready & MEDIA != 0 {
-                    return Ok(MediaReady::Empty);
+                    return Ok(MediaReady::Writable);
                 }
                 let n = sink.read(&mut buf)?;
                 assert_eq!(&buf[..n], previous);
-                Ok(MediaReady::Pending)
+                Ok(MediaReady::Busy)
             });
             assert!(submission.sent.unwrap());
             assert_eq!(submission.gate_missed, seq != 0);
@@ -476,6 +496,48 @@ mod tests {
         }
         let size = peer.read(&mut sdu).unwrap();
         assert_eq!(&sdu[..size], second.as_slice());
+    }
+
+    #[test]
+    fn timed_read_drains_final_signal_before_eof() -> io::Result<()> {
+        let (stream, mut peer) = UnixStream::pair()?;
+        let reader = PacketSocket {
+            stream,
+            role: Role::Signaling { takeover: false },
+        };
+        peer.write_all(b"reply")?;
+        drop(peer);
+        let mut buffer = [0; 5];
+        assert_eq!(reader.read(&mut buffer, Some(REQUEST_TIMEOUT))?, 5);
+        assert_eq!(&buffer, b"reply");
+        assert_eq!(reader.read(&mut buffer, Some(REQUEST_TIMEOUT))?, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn teardown_drains_queued_reply_even_when_stopping() -> io::Result<()> {
+        let (stream, mut peer) = UnixStream::pair()?;
+        let writer = PacketSocket {
+            stream,
+            role: Role::Avrcp(Arc::new(AtomicBool::new(true))),
+        };
+        writer.configure(672)?;
+        assert!(writer.try_send_ready(b"reply")?);
+        assert!(!socket::is_writable(writer.stream.as_fd())?);
+        assert!(
+            writer
+                .send_signal(b"start", SignalWrite::Normal)
+                .is_err_and(|error| error.kind() == io::ErrorKind::Interrupted)
+        );
+        peer.set_read_timeout(Some(REQUEST_TIMEOUT))?;
+        let reader = std::thread::spawn(move || {
+            let mut bytes = [0; 10];
+            peer.read_exact(&mut bytes).unwrap();
+            assert_eq!(&bytes, b"replyclose");
+        });
+        writer.send_signal(b"close", SignalWrite::Teardown)?;
+        reader.join().unwrap();
+        Ok(())
     }
 
     #[test]

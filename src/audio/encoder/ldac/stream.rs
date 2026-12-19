@@ -4,52 +4,76 @@ use serde::{Deserialize, Serialize};
 use std::{io, time::Instant};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(from = "StoredMode", into = "StoredMode")]
 pub(crate) enum BitrateMode {
     Fixed(Bitrate),
     #[default]
     Auto,
+    AutoSq,
+}
+
+// Keep the existing profile and worker protocol representation.
+#[derive(Deserialize, Serialize)]
+enum StoredMode {
+    Fixed(Bitrate),
+    Auto,
     AutoMax(Bitrate),
 }
 
-impl BitrateMode {
-    pub(crate) fn auto_max(ceiling: Bitrate) -> Self {
-        if ceiling == Bitrate::HQ {
-            Self::Auto
-        } else {
-            Self::AutoMax(ceiling)
+impl From<StoredMode> for BitrateMode {
+    fn from(mode: StoredMode) -> Self {
+        match mode {
+            StoredMode::Fixed(rate) => Self::Fixed(rate),
+            StoredMode::AutoMax(Bitrate::MQ) => Self::Fixed(Bitrate::MQ),
+            StoredMode::AutoMax(Bitrate::SQ) => Self::AutoSq,
+            StoredMode::Auto | StoredMode::AutoMax(_) => Self::Auto,
         }
     }
+}
+
+impl From<BitrateMode> for StoredMode {
+    fn from(mode: BitrateMode) -> Self {
+        match mode {
+            BitrateMode::Fixed(rate) => Self::Fixed(rate),
+            BitrateMode::Auto => Self::Auto,
+            BitrateMode::AutoSq => Self::AutoMax(Bitrate::SQ),
+        }
+    }
+}
+
+impl BitrateMode {
+    pub(crate) const ADAPTIVE: [Self; 2] = [Self::AutoSq, Self::Auto];
 
     pub(crate) fn choices() -> impl Iterator<Item = Self> {
-        Bitrate::TIERS
+        Self::ADAPTIVE
             .into_iter()
-            .map(Self::auto_max)
             .chain(Bitrate::TIERS.into_iter().map(Self::Fixed))
     }
 
     pub(crate) fn is_auto(self) -> bool {
-        matches!(self, Self::Auto | Self::AutoMax(_))
+        !matches!(self, Self::Fixed(_))
     }
 
-    pub(crate) fn is_turbo(self) -> bool {
-        matches!(self, Self::Auto)
-            || matches!(self, Self::AutoMax(ceiling) if ceiling == Bitrate::HQ)
+    pub(crate) fn ceiling(self) -> Bitrate {
+        match self {
+            Self::Auto => Bitrate::HQ,
+            Self::AutoSq => Bitrate::SQ,
+            Self::Fixed(bitrate) => bitrate,
+        }
     }
 
     pub(crate) fn label(self, rate: SampleRate) -> String {
-        match self {
-            Self::Auto => format!("Auto ≤ {}", Bitrate::HQ.kbps_at(rate)),
-            Self::AutoMax(ceiling) => format!("Auto ≤ {}", ceiling.kbps_at(rate)),
-            Self::Fixed(bitrate) => format!("{} kbps", bitrate.kbps_at(rate)),
+        let kbps = self.ceiling().kbps_at(rate);
+        if self.is_auto() {
+            format!("Auto ≤ {kbps}")
+        } else {
+            format!("{kbps} kbps")
         }
     }
 
     fn start(self) -> (Bitrate, Option<Abr>) {
-        match self {
-            Self::Fixed(bitrate) => (bitrate, None),
-            Self::Auto => (Bitrate::HQ, Some(Abr::new(Bitrate::HQ))),
-            Self::AutoMax(ceiling) => (ceiling, Some(Abr::new(ceiling))),
-        }
+        let target = self.ceiling();
+        (target, self.is_auto().then(|| Abr::new(target)))
     }
 }
 
@@ -109,6 +133,13 @@ impl StreamEncoder {
         // Waiting and SUSPEND can describe the same gap. Discard libldac's
         // buffered PCM and encoded frames once, before the next input block.
         self.reset_pending = true;
+    }
+
+    pub(crate) fn discard_packet(&mut self, samples: u32) {
+        // Encoding advances RTP before the socket accepts the packet.
+        self.encoder.sequence = self.encoder.sequence.wrapping_sub(1);
+        self.encoder.timestamp = self.encoder.timestamp.wrapping_sub(samples);
+        self.discontinuity();
     }
 
     pub(crate) fn packet(&mut self, pcm: &mut PcmBlock) -> io::Result<Option<Packet<'_>>> {
@@ -174,6 +205,35 @@ mod tests {
     }
 
     #[test]
+    fn cancelled_packet_does_not_advance_rtp_on_resume() {
+        let mut stream = StreamEncoder::new(
+            895,
+            SampleRate::Hz48000,
+            ChannelMode::Stereo,
+            BitDepth::Float32,
+            BitrateMode::Auto,
+        )
+        .unwrap();
+        let mut next = |level| {
+            loop {
+                if let Some(packet) = stream.packet(&mut [level; SAMPLES_PER_BLOCK]).unwrap() {
+                    return (packet.bytes[2..8].to_vec(), packet.samples);
+                }
+            }
+        };
+        let (_, first) = next(0.0);
+        let (header, samples) = next(0.75);
+        assert_eq!(header[2..], first.to_be_bytes());
+        stream.discard_packet(samples);
+        loop {
+            if let Some(packet) = stream.packet(&mut [0.0; SAMPLES_PER_BLOCK]).unwrap() {
+                assert_eq!(packet.bytes[2..8], header);
+                break;
+            }
+        }
+    }
+
+    #[test]
     fn switching_auto_ceiling_and_fixed_bitrate_preserves_rtp() {
         let fixed = Bitrate::Q0;
         let ceiling = Bitrate::SQ;
@@ -191,7 +251,7 @@ mod tests {
 
         for (depth, mode, bitrate) in [
             (BitDepth::Float32, BitrateMode::Auto, Bitrate::HQ),
-            (BitDepth::S24, BitrateMode::AutoMax(ceiling), ceiling),
+            (BitDepth::S24, BitrateMode::AutoSq, ceiling),
             (BitDepth::S24, BitrateMode::Fixed(fixed), fixed),
             (BitDepth::S24, BitrateMode::Auto, Bitrate::HQ),
         ] {

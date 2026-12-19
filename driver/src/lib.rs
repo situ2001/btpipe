@@ -384,11 +384,7 @@ unsafe extern "C" fn release(receiver: *mut c_void) -> u32 {
     if receiver != driver_ref().cast() {
         return 0;
     }
-    let Ok(previous) =
-        REF_COUNT.try_update(Relaxed, Relaxed, |count| Some(count.saturating_sub(1)))
-    else {
-        unreachable!("the reference count update always returns a value");
-    };
+    let previous = REF_COUNT.update(Relaxed, Relaxed, |count| count.saturating_sub(1));
     previous.saturating_sub(1)
 }
 

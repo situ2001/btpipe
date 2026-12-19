@@ -40,8 +40,8 @@ fn serve(mut control: &UnixStream, address: &str, psm: u16, takeover: bool) -> i
         ));
     }
     let check_owner = move || check_parent(control);
-    let prefix = address.replace(':', "-");
-    let peer = Peer::lookup(address, check_owner)?;
+    let prefix = crate::bluetooth::device_address(address);
+    let mut peer = Peer::lookup(address, check_owner)?;
     if takeover {
         let mut published = has_device_uid_prefix(&prefix)?;
         if !published && !peer.connected()? {

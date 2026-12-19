@@ -37,7 +37,8 @@ fn play(
     const TONE_HZ: f64 = 440.0;
     const AMPLITUDE: f32 = 0.2;
 
-    let mut link = PlaybackLink::connect(query, takeover, report)?;
+    report(Event::Connecting);
+    let mut link = PlaybackLink::connect(query, takeover, || report(Event::Negotiating))?;
     let config = StreamConfig {
         bitrate: BitrateMode::Fixed(Bitrate::DEFAULT),
         ..StreamConfig::default()

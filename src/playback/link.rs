@@ -23,14 +23,13 @@ impl PlaybackLink {
     pub(super) fn connect(
         query: &str,
         takeover: bool,
-        report: &mut dyn FnMut(Event),
+        connected: impl FnOnce(),
     ) -> io::Result<Self> {
-        report(Event::Connecting);
         let device = bluetooth::paired_device(query)?;
         stream_wake::check_stop()?;
         let mut session = Session::connect(&device, takeover)?;
         stream_wake::check_stop()?;
-        report(Event::Negotiating);
+        connected();
         let sinks = session.sinks()?;
         stream_wake::check_stop()?;
         Ok(Self {

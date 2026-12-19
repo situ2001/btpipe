@@ -116,7 +116,7 @@ impl Drop for DefaultOutputGuard {
 // Keep the device published until the parent restores the route, even if
 // the worker releases its own lease before the parent reaps it.
 pub(crate) struct OutputRoute {
-    _default_output: DefaultOutputGuard,
+    _default_output: Option<DefaultOutputGuard>,
     _heartbeat: Heartbeat,
     _lease: ReaderLease,
 }
@@ -125,11 +125,19 @@ impl OutputRoute {
     pub(crate) fn switch_to_btpipe() -> Option<Self> {
         let driver = loaded_driver().ok()?;
         let lease = ReaderLease::acquire(driver).ok()?;
-        Some(Self {
-            _default_output: DefaultOutputGuard::switch_to(device()?)?,
-            _heartbeat: Heartbeat::start(driver),
+        Some(Self::new(
+            lease,
+            Some(DefaultOutputGuard::switch_to(device()?)?),
+        ))
+    }
+
+    // Restore the output and stop the heartbeat before releasing the lease.
+    fn new(lease: ReaderLease, default_output: Option<DefaultOutputGuard>) -> Self {
+        Self {
+            _default_output: default_output,
+            _heartbeat: Heartbeat::start(lease.0),
             _lease: lease,
-        })
+        }
     }
 }
 
@@ -267,10 +275,7 @@ impl FetchSchedule {
 }
 
 pub(super) struct HalInput {
-    // Restore default output and stop the heartbeat before releasing the lease.
-    _default_output: Option<DefaultOutputGuard>,
-    _heartbeat: Heartbeat,
-    _lease: ReaderLease,
+    _route: OutputRoute,
     driver: AudioObjectID,
     device: AudioObjectID,
     schedule: FetchSchedule,
@@ -321,9 +326,7 @@ impl HalInput {
             .flatten();
 
         Ok(Self {
-            _default_output: default_output,
-            _heartbeat: Heartbeat::start(driver),
-            _lease: lease,
+            _route: OutputRoute::new(lease, default_output),
             driver,
             device,
             schedule: FetchSchedule::new(Instant::now()),
@@ -360,6 +363,13 @@ impl HalInput {
 
     pub(super) fn take_rate_changed(&mut self) -> Option<u32> {
         std::mem::take(&mut self.rate_changed).then(|| self.sample_rate_hz())
+    }
+
+    pub(super) fn discard_buffered(&mut self) {
+        self.chunk = None;
+        // A negative cursor snapshots the current end of the driver ring.
+        self.state = CursorState::new();
+        self.schedule = FetchSchedule::new(Instant::now());
     }
 
     pub(super) fn take_discontinuity(&mut self) -> bool {

@@ -23,6 +23,7 @@ const WAIT_AFTER: Duration = Duration::from_secs(1);
 const SUSPEND_AFTER_WAIT: Duration = Duration::from_secs(4);
 
 enum Activity {
+    Buffering(Instant),
     Sending(Instant),
     Waiting { suspend_at: Option<Instant> },
     Suspended,
@@ -172,7 +173,7 @@ impl<'a> Output<'a> {
 
             if driver.is_suspended() {
                 if !matches!(self.activity, Activity::Suspended) {
-                    capture.mark_discontinuity();
+                    capture.mark_discontinuity()?;
                     self.mark_suspended();
                 }
             } else if matches!(self.activity, Activity::Suspended) {
@@ -182,15 +183,25 @@ impl<'a> Output<'a> {
 
             let block = capture.read_block()?;
             let has_block = block.is_some();
-            if block.as_ref().is_some_and(|block| block.discontinuity) {
-                self.discontinuity();
-            }
-            if let Some(block) = block
-                && let Some(packet) = self.submit(driver, block.samples)?
-            {
-                delay.flush(driver.take_delay_report(), Some(capture), self.report);
-                if !self.record_sent(packet)? {
-                    return Ok(None);
+            if let Some(block) = block {
+                if block.discontinuity {
+                    self.discontinuity();
+                }
+                if driver.is_suspended() {
+                    driver.resume()?;
+                }
+                if !matches!(self.activity, Activity::Sending(_)) {
+                    self.begin_buffering(inputs.input, Instant::now());
+                }
+                if let Some(packet) = self.submit(driver, block.samples)? {
+                    delay.flush(driver.take_delay_report(), Some(capture), self.report);
+                    if !self.record_sent(packet)? {
+                        if !driver.is_suspended() {
+                            return Ok(None);
+                        }
+                        capture.mark_discontinuity()?;
+                        self.mark_suspended();
+                    }
                 }
             }
             if let Some(next) = self.handle_source_rate(capture, inputs) {
@@ -199,14 +210,12 @@ impl<'a> Output<'a> {
             wait = if has_block {
                 InputWait::Ready
             } else {
-                let previous = std::mem::discriminant(&self.activity);
-                let idle =
-                    self.input_idle_deadline(inputs.input, Instant::now(), || driver.suspend())?;
-                // Discard a short read once on entry to Waiting or Suspended.
-                // Later reads can accumulate the first complete block for START.
-                if std::mem::discriminant(&self.activity) != previous {
-                    capture.mark_discontinuity();
-                }
+                let idle = self.input_idle_deadline(
+                    inputs.input,
+                    Instant::now(),
+                    || driver.suspend(),
+                    || capture.mark_discontinuity(),
+                )?;
                 let deadline = [capture.next_read_deadline(), idle]
                     .into_iter()
                     .flatten()
@@ -293,10 +302,22 @@ impl<'a> Output<'a> {
         driver: &mut Driver<'_, '_>,
         block: &mut PcmBlock,
     ) -> io::Result<()> {
+        if driver.is_suspended() {
+            driver.resume()?;
+        }
         if let Some(packet) = self.submit(driver, block)? {
             self.record_sent(packet)?;
         }
         Ok(())
+    }
+
+    // START can succeed before LDAC produces a packet. Track even one block
+    // so the next gap discards it without reporting unsent samples as progress.
+    fn begin_buffering(&mut self, input: Input, now: Instant) {
+        if matches!(self.activity, Activity::Suspended) {
+            (self.report)(Event::WaitingForAudio(input));
+        }
+        self.activity = Activity::Buffering(now);
     }
 
     fn submit(
@@ -304,13 +325,6 @@ impl<'a> Output<'a> {
         driver: &mut Driver<'_, '_>,
         block: &mut PcmBlock,
     ) -> io::Result<Option<SubmittedPacket>> {
-        // START on the first PCM block, even if LDAC needs more to form a packet.
-        if driver.is_suspended() {
-            driver.resume()?;
-        }
-        if !matches!(self.activity, Activity::Sending(_)) {
-            self.activity = Activity::waiting(Instant::now());
-        }
         self.process_pcm(block);
         let Some(packet) = encode_packet(&mut self.encoder, self.sent_samples, block)? else {
             return Ok(None);
@@ -334,7 +348,6 @@ impl<'a> Output<'a> {
         );
         Ok(Some(SubmittedPacket {
             sent,
-
             samples,
             payload_bytes,
             started,
@@ -344,6 +357,7 @@ impl<'a> Output<'a> {
 
     fn record_sent(&mut self, packet: SubmittedPacket) -> io::Result<bool> {
         if !packet.sent? {
+            self.encoder.discard_packet(packet.samples);
             return Ok(false);
         }
         let SubmittedPacket {
@@ -414,27 +428,34 @@ impl<'a> Output<'a> {
         input: Input,
         now: Instant,
         suspend: impl FnOnce() -> io::Result<bool>,
+        discard: impl FnOnce() -> io::Result<()>,
     ) -> io::Result<Option<Instant>> {
-        if let Activity::Sending(last_packet) = self.activity {
-            let deadline = last_packet + WAIT_AFTER;
-            if now < deadline {
-                return Ok(Some(deadline));
+        match self.activity {
+            Activity::Sending(last) | Activity::Buffering(last) => {
+                let deadline = last + WAIT_AFTER;
+                if now < deadline {
+                    return Ok(Some(deadline));
+                }
+                discard()?;
+                self.wait_for_audio(input, now);
+                return Ok(Some(now + SUSPEND_AFTER_WAIT));
             }
-            self.wait_for_audio(input, now);
-        }
-        let Activity::Waiting {
-            suspend_at: Some(deadline),
-        } = self.activity
-        else {
-            return Ok(None);
-        };
-        if now < deadline {
-            return Ok(Some(deadline));
-        }
-        if suspend()? {
-            self.mark_suspended();
-        } else {
-            self.activity = Activity::Waiting { suspend_at: None };
+            Activity::Waiting {
+                suspend_at: Some(deadline),
+            } => {
+                if now < deadline {
+                    return Ok(Some(deadline));
+                }
+                let suspended = suspend()?;
+                discard()?;
+                if suspended {
+                    self.mark_suspended();
+                } else {
+                    self.discontinuity();
+                    self.activity = Activity::Waiting { suspend_at: None };
+                }
+            }
+            Activity::Waiting { suspend_at: None } | Activity::Suspended => {}
         }
         Ok(None)
     }
@@ -588,11 +609,17 @@ mod tests {
                     .packet(&mut [0.75; SAMPLES_PER_BLOCK])?
                     .is_none()
             );
-            output.input_idle_deadline(Input::Tap, now + WAIT_AFTER, || panic!("early suspend"))?;
+            output.input_idle_deadline(
+                Input::Tap,
+                now + WAIT_AFTER,
+                || panic!("early suspend"),
+                || Ok(()),
+            )?;
             output.input_idle_deadline(
                 Input::Tap,
                 now + WAIT_AFTER + SUSPEND_AFTER_WAIT,
                 || Ok(true),
+                || Ok(()),
             )?;
 
             let (resumed, _) = packet(&mut output.encoder, 0.0)?;
@@ -616,10 +643,15 @@ mod tests {
         let suspend_at = waiting + SUSPEND_AFTER_WAIT;
         let mut calls = 0;
         let mut idle = |now| {
-            output.input_idle_deadline(Input::Tap, now, || {
-                calls += 1;
-                Ok(true)
-            })
+            output.input_idle_deadline(
+                Input::Tap,
+                now,
+                || {
+                    calls += 1;
+                    Ok(true)
+                },
+                || Ok(()),
+            )
         };
         assert_eq!(idle(start)?, Some(waiting));
         assert_eq!(idle(waiting)?, Some(suspend_at));
@@ -644,24 +676,65 @@ mod tests {
     }
 
     #[test]
+    fn short_resume_exits_suspended_and_discards_pcm_even_if_suspend_is_rejected() -> io::Result<()>
+    {
+        let mut events = Vec::new();
+        let mut report = |event| events.push(event);
+        let mut output = output(&mut report)?;
+        output.mark_suspended();
+        let now = Instant::now();
+        output.begin_buffering(Input::Hal, now);
+        let mut pcm = [0.75; SAMPLES_PER_BLOCK];
+        output.process_pcm(&mut pcm);
+        assert!(output.encoder.packet(&mut pcm)?.is_none());
+        let mut gaps = 0;
+        let mut discard = || {
+            gaps += 1;
+            Ok(())
+        };
+        let idle = now + WAIT_AFTER;
+        let deadline = output.input_idle_deadline(
+            Input::Hal,
+            idle,
+            || panic!("early suspend"),
+            &mut discard,
+        )?;
+        assert_eq!(deadline, Some(idle + SUSPEND_AFTER_WAIT));
+        output.input_idle_deadline(Input::Hal, idle + SUSPEND_AFTER_WAIT, || Ok(false), discard)?;
+        assert_eq!(gaps, 2);
+        let mut fresh = [0.5; SAMPLES_PER_BLOCK];
+        output.process_pcm(&mut fresh);
+        assert_eq!(fresh[0], 0.0);
+        assert!(output.encoder.packet(&mut fresh)?.is_none());
+        assert!(matches!(
+            events.as_slice(),
+            [Event::Suspended, Event::WaitingForAudio(Input::Hal), ..]
+        ));
+        Ok(())
+    }
+
+    #[test]
     fn initial_idle_wait_stops_scheduling_after_rejection() -> io::Result<()> {
         let mut report = |_| {};
         let mut output = output(&mut report)?;
         let now = Instant::now();
         let Some(deadline) =
-            output.input_idle_deadline(Input::Hal, now, || panic!("early SUSPEND"))?
+            output.input_idle_deadline(Input::Hal, now, || panic!("early SUSPEND"), || Ok(()))?
         else {
             panic!("initial capture must have an idle deadline");
         };
         assert!(deadline <= now + SUSPEND_AFTER_WAIT);
         assert_eq!(
-            output.input_idle_deadline(Input::Hal, deadline, || Ok(false))?,
+            output.input_idle_deadline(Input::Hal, deadline, || Ok(false), || Ok(()))?,
             None
         );
         assert_eq!(
-            output.input_idle_deadline(Input::Hal, deadline + WAIT_AFTER, || panic!(
-                "repeated SUSPEND"
-            ))?,
+            output.input_idle_deadline(
+                Input::Hal,
+                deadline + WAIT_AFTER,
+                || panic!("repeated SUSPEND"),
+                || Ok(())
+            )?,
             None
         );
         Ok(())
@@ -745,9 +818,11 @@ mod tests {
         }
         let now = Instant::now();
         output.activity = Activity::Sending(now - WAIT_AFTER);
-        assert!(output
-            .input_idle_deadline(Input::Hal, now, || Ok(false))?
-            .is_some());
+        assert!(
+            output
+                .input_idle_deadline(Input::Hal, now, || Ok(false), || Ok(()))?
+                .is_some()
+        );
         check_fade(&mut output);
         Ok(())
     }

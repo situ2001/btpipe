@@ -25,6 +25,16 @@ impl Slider {
         Self::Crossfeed,
     ];
 
+    pub(super) fn copy_value(self, draft: StreamConfig, target: &mut StreamConfig) {
+        match self {
+            Self::Rate => target.sample_rate = draft.sample_rate,
+            Self::Depth => target.bit_depth = draft.bit_depth,
+            Self::Bitrate => target.bitrate = draft.bitrate,
+            Self::Channel => target.channel_mode = draft.channel_mode,
+            Self::Crossfeed => target.crossfeed = draft.crossfeed,
+        }
+    }
+
     pub(super) const fn label(self) -> &'static str {
         match self {
             Self::Rate => "Sample rate",

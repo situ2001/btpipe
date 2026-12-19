@@ -105,20 +105,12 @@ impl Bitrate {
 
     // EQMIDs in ldacBT.h and ldacBT_ex.h, ordered by the vendored preset table.
     // These bitrates are for 48 kHz stereo.
-    const PRESETS: [Self; 13] = [
+    const PRESETS: [Self; 5] = [
         Self::HQ,
         Self::SQ,
-        Self::Q0,              // Q0
-        Self::preset(396, 4),  // Q1
+        Self::Q0,             // Q0
+        Self::preset(396, 4), // Q1
         Self::MQ,
-        Self::preset(282, 5),  // Q2
-        Self::preset(246, 6),  // Q3
-        Self::preset(216, 7),  // Q4
-        Self::preset(198, 8),  // Q5
-        Self::preset(180, 9),  // Q6
-        Self::preset(162, 10), // Q7
-        Self::preset(150, 11), // Q8
-        Self::preset(138, 12), // Q9 (EQMID_END)
     ];
 
     const fn preset(kbps: u32, eqmid: c_int) -> Self {
@@ -397,9 +389,7 @@ mod tests {
 
     #[test]
     fn every_preset_encodes_at_its_selected_bitrate() {
-        let expected = [
-            990, 660, 492, 396, 330, 282, 246, 216, 198, 180, 162, 150, 138,
-        ];
+        let expected = [990, 660, 492, 396, 330];
         assert!(Bitrate::supported_kbps().eq(expected));
 
         let mut pcm = [0.0; SAMPLES_PER_BLOCK];

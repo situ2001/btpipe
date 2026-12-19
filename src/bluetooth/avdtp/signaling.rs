@@ -7,7 +7,7 @@ use std::{
 };
 
 pub(super) trait Signaling {
-    fn send(&self, packet: &[u8]) -> io::Result<()>;
+    fn send(&self, packet: &[u8], mode: classic::SignalWrite) -> io::Result<()>;
     fn receive(&mut self, buffer: &mut [u8], timeout: Duration) -> io::Result<Option<usize>>;
 }
 
@@ -41,9 +41,9 @@ impl ClassicSignaling {
 }
 
 impl Signaling for ClassicSignaling {
-    fn send(&self, packet: &[u8]) -> io::Result<()> {
+    fn send(&self, packet: &[u8], mode: classic::SignalWrite) -> io::Result<()> {
         check_mtu(packet, self.mtu)?;
-        self.channel.send(packet)
+        self.channel.send_signal(packet, mode)
     }
 
     fn receive(&mut self, buffer: &mut [u8], timeout: Duration) -> io::Result<Option<usize>> {

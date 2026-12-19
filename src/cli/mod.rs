@@ -241,15 +241,16 @@ impl BitrateArg {
     fn for_rate(self, rate: SampleRate) -> Result<BitrateMode, String> {
         match self {
             Self::Auto => Ok(BitrateMode::Auto),
-            Self::AutoMax(kbps) => Bitrate::TIERS
+            Self::AutoMax(kbps) => BitrateMode::ADAPTIVE
                 .into_iter()
-                .find(|bitrate| bitrate.kbps_at(rate) == kbps)
-                .map(BitrateMode::auto_max)
+                .find(|mode| mode.ceiling().kbps_at(rate) == kbps)
                 .ok_or_else(|| {
+                    let choices = BitrateMode::ADAPTIVE
+                        .map(|mode| mode.ceiling().kbps_at(rate).to_string())
+                        .join(", ");
                     format!(
-                        "unsupported ABR ceiling {kbps} kbps at {} Hz; choose {} kbps",
-                        rate.hz(),
-                        bitrate_choices(rate),
+                        "unsupported ABR ceiling {kbps} kbps at {} Hz; choose {choices} kbps",
+                        rate.hz()
                     )
                 }),
             Self::Fixed(kbps) => Bitrate::TIERS
@@ -281,9 +282,9 @@ fn print_event(event: Event, waiting: &mut bool) {
         }) => {
             let rate = match config.bitrate {
                 BitrateMode::Auto => format!("auto (starting at {target_kbps} kbps)"),
-                BitrateMode::AutoMax(ceiling) => format!(
+                BitrateMode::AutoSq => format!(
                     "auto <= {} kbps (starting at {target_kbps} kbps)",
-                    ceiling.kbps_at(config.sample_rate)
+                    config.bitrate.ceiling().kbps_at(config.sample_rate)
                 ),
                 BitrateMode::Fixed(_) => format!("{target_kbps} kbps"),
             };
@@ -443,14 +444,16 @@ mod cli_tests {
 
     #[test]
     fn stream_accepts_auto_max_tiers_and_normalizes_hq_to_auto() {
+        for raw in ["auto-max:330", "auto-max:303"] {
+            assert!(raw.parse::<BitrateArg>().is_err());
+        }
         for (raw, rate, expected) in [
-            ("auto-max:330", SampleRate::Hz48000, BitrateMode::AutoMax(Bitrate::MQ)),
-            ("auto-max:660", SampleRate::Hz48000, BitrateMode::AutoMax(Bitrate::SQ)),
+            ("auto-max:660", SampleRate::Hz48000, BitrateMode::AutoSq),
             ("auto-max:990", SampleRate::Hz48000, BitrateMode::Auto),
-            ("auto-max:606", SampleRate::Hz44100, BitrateMode::AutoMax(Bitrate::SQ)),
+            ("auto-max:606", SampleRate::Hz44100, BitrateMode::AutoSq),
         ] {
-            let cli = Cli::try_parse_from(["btpipe", "stream", "--bitrate", raw, "Headset"])
-                .unwrap();
+            let cli =
+                Cli::try_parse_from(["btpipe", "stream", "--bitrate", raw, "Headset"]).unwrap();
             let Some(Command::Stream { bitrate, .. }) = cli.command else {
                 panic!("expected stream command");
             };

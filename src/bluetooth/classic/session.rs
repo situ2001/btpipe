@@ -1,6 +1,7 @@
 //! One process per Classic peer. CoreBluetooth keys channels by PSM on a
 //! peer, but AVDTP requires two independent channels on the same PSM.
 use super::Role;
+use crate::bluetooth::errors;
 use crate::stream_wake;
 use rustix::{
     io::{FdFlags, fcntl_setfd},
@@ -31,36 +32,9 @@ pub(super) const OPEN: u8 = b'L';
 const CHANNEL: u8 = b'C';
 const FAILURE: u8 = b'E';
 
-// ErrorKind has no stable numeric representation. Keep the SPI errors and
-// transport errors distinct so playback can decide whether to reconnect.
-const ERROR_KINDS: &[ErrorKind] = &[
-    ErrorKind::Other,
-    ErrorKind::PermissionDenied,
-    ErrorKind::Unsupported,
-    ErrorKind::InvalidData,
-    ErrorKind::InvalidInput,
-    ErrorKind::NotFound,
-    ErrorKind::Interrupted,
-    ErrorKind::TimedOut,
-    ErrorKind::NotConnected,
-    ErrorKind::BrokenPipe,
-    ErrorKind::ConnectionAborted,
-    ErrorKind::ConnectionReset,
-    ErrorKind::ConnectionRefused,
-    ErrorKind::HostUnreachable,
-    ErrorKind::NetworkUnreachable,
-    ErrorKind::NetworkDown,
-    ErrorKind::UnexpectedEof,
-    ErrorKind::WriteZero,
-    ErrorKind::WouldBlock,
-];
-
 pub(super) fn send_failure(mut control: &UnixStream, error: &io::Error) -> io::Result<()> {
-    let kind = ERROR_KINDS
-        .iter()
-        .position(|&kind| kind == error.kind())
-        .unwrap_or(0);
-    control.write_all(&[FAILURE, kind as u8])?;
+    let kind = errors::encode(error.kind());
+    control.write_all(&[FAILURE, kind])?;
     control.write_all(error.to_string().as_bytes())?;
     control.shutdown(Shutdown::Write)
 }
@@ -148,14 +122,17 @@ impl Session {
             .arg("classic-channel")
             .arg(address.to_str().map_err(io::Error::other)?)
             .arg(psm.to_string());
-        if matches!(role, Role::Signaling { takeover: true }) {
+        if role.takeover() {
             command.arg("--takeover");
+        }
+        // TUI owners inherit the worker group so forced quit reaches blocked IPC.
+        // Standalone playback handles Ctrl-C first so it can send CLOSE.
+        if env::var_os(crate::bluetooth::WORKER_GROUP).is_none() {
+            command.process_group(0);
         }
         let child = command
             .stdin(Stdio::from(OwnedFd::from(child_socket)))
             .stdout(Stdio::null())
-            // Ctrl-C goes to the playback process first so it can send CLOSE.
-            .process_group(0)
             .spawn()?;
         drop(command);
         let session = Self { child, control };
@@ -233,9 +210,7 @@ pub(super) fn receive(
             }
             FAILURE => {
                 let [code] = reader.read_bytes()?;
-                let kind = *ERROR_KINDS
-                    .get(usize::from(code))
-                    .ok_or(ErrorKind::InvalidData)?;
+                let kind = errors::decode(code).ok_or(ErrorKind::InvalidData)?;
                 // Keep the bytes across timeouts, even in the middle of a UTF-8 character.
                 let mut bytes = Vec::new();
                 reader.retry(|| (&*control).read_to_end(&mut bytes))?;

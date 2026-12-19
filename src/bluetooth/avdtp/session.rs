@@ -1,7 +1,7 @@
 use super::{
     super::{
         Device, REQUEST_TIMEOUT,
-        classic::{self, Role},
+        classic::{self, Role, SignalWrite},
     },
     signaling::{ClassicSignaling, Signaling},
     stream::Media,
@@ -64,6 +64,18 @@ struct Endpoint {
     open: bool,
     streaming: bool,
     suspend_rejected: bool,
+}
+
+struct SignalPacket {
+    header: u8,
+    signal: u8,
+    length: usize,
+}
+
+impl SignalPacket {
+    fn is_command(&self) -> bool {
+        self.header & 3 == 0
+    }
 }
 
 impl Session {
@@ -167,40 +179,12 @@ fn channel_error(kind: &str, error: &io::Error) -> io::Error {
     io::Error::new(error.kind(), format!("open AVDTP {kind} channel: {error}"))
 }
 
-pub(crate) fn transport_failed(error: &io::Error) -> bool {
-    use io::ErrorKind;
-    matches!(
-        error.kind(),
-        ErrorKind::BrokenPipe
-            | ErrorKind::ConnectionAborted
-            | ErrorKind::ConnectionReset
-            | ErrorKind::ConnectionRefused
-            | ErrorKind::HostUnreachable
-            | ErrorKind::NetworkUnreachable
-            | ErrorKind::NetworkDown
-            | ErrorKind::NotConnected
-            | ErrorKind::UnexpectedEof
-            | ErrorKind::WriteZero
-            | ErrorKind::TimedOut
-            | ErrorKind::WouldBlock
-    )
-}
-
 impl State {
     // Media and signaling use separate channels. Only a terminal error on
     // signaling itself prevents us from releasing the remote endpoint.
     fn signaling_io<T>(&mut self, result: io::Result<T>) -> io::Result<T> {
-        use io::ErrorKind;
         result.inspect_err(|error| {
-            if matches!(
-                error.kind(),
-                ErrorKind::BrokenPipe
-                    | ErrorKind::ConnectionAborted
-                    | ErrorKind::ConnectionReset
-                    | ErrorKind::NotConnected
-                    | ErrorKind::UnexpectedEof
-                    | ErrorKind::WriteZero
-            ) {
+            if crate::bluetooth::errors::signaling_closed(error) {
                 self.endpoint = None;
                 self.pending_reply = None;
                 self.pending_delay_tenths_ms = None;
@@ -233,12 +217,12 @@ impl State {
         if endpoint.config.delay_reporting {
             let deadline = Instant::now() + REQUEST_TIMEOUT;
             while self.pending_delay_tenths_ms.is_none() {
-                let Some((header, signal, length)) = self.receive_until(channel, deadline)? else {
+                let Some(packet) = self.receive_until(channel, deadline)? else {
                     break;
                 };
-                if header & 3 == 0 {
-                    self.answer(header, signal, length, |reply| {
-                        channel.send(reply).map(|()| true)
+                if packet.is_command() {
+                    self.answer(packet, |reply| {
+                        channel.send(reply, SignalWrite::Normal).map(|()| true)
                     })?;
                 }
                 stream_wake::check_stop()?;
@@ -302,7 +286,7 @@ impl State {
         self.pending_delay_tenths_ms = None;
         let Some(endpoint) = self.endpoint else {
             return self
-                .flush_reply(|reply| channel.send(reply).map(|()| true))
+                .flush_reply(|reply| channel.send(reply, SignalWrite::Teardown).map(|()| true))
                 .map(|_| ());
         };
         let signal = if endpoint.open { CLOSE } else { ABORT };
@@ -333,10 +317,10 @@ impl State {
     ) -> io::Result<()> {
         if self.has_pending_reply() {
             self.flush_reply(|reply| channel.try_send(reply))?;
-        } else if let Some((header, signal, length)) = self.receive(channel, Duration::ZERO)?
-            && header & 3 == 0
+        } else if let Some(packet) = self.receive(channel, Duration::ZERO)?
+            && packet.is_command()
         {
-            self.answer(header, signal, length, |reply| channel.try_send(reply))?;
+            self.answer(packet, |reply| channel.try_send(reply))?;
         }
         Ok(())
     }
@@ -347,7 +331,7 @@ impl State {
         deadline: Instant,
     ) -> io::Result<()> {
         if Instant::now() >= deadline
-            || !self.flush_reply(|reply| channel.send(reply).map(|()| true))?
+            || !self.flush_reply(|reply| channel.send(reply, SignalWrite::Normal).map(|()| true))?
         {
             return Ok(());
         }
@@ -356,12 +340,12 @@ impl State {
             if remaining.is_zero() {
                 return Ok(());
             }
-            let Some((header, signal, length)) = self.receive(channel, remaining)? else {
+            let Some(packet) = self.receive(channel, remaining)? else {
                 return Ok(());
             };
-            if header & 3 == 0
-                && !self.answer(header, signal, length, |reply| {
-                    channel.send(reply).map(|()| true)
+            if packet.is_command()
+                && !self.answer(packet, |reply| {
+                    channel.send(reply, SignalWrite::Normal).map(|()| true)
                 })?
             {
                 return Ok(());
@@ -385,24 +369,34 @@ impl State {
         body: &[u8],
         deadline: Option<Instant>,
     ) -> io::Result<Vec<u8>> {
-        self.flush_reply(|reply| channel.send(reply).map(|()| true))?;
+        let mode = if matches!(signal, CLOSE | ABORT) {
+            SignalWrite::Teardown
+        } else {
+            SignalWrite::Normal
+        };
+        self.flush_reply(|reply| channel.send(reply, mode).map(|()| true))?;
         let label = self.label;
         self.label = (label + 1) & 0x0f;
         let mut command = vec![label << 4, signal];
         command.extend_from_slice(body);
         tracing::debug!(label, signal, "AVDTP request");
-        self.signaling_io(channel.send(&command))?;
+        self.signaling_io(channel.send(&command, mode))?;
 
         let deadline = deadline.unwrap_or_else(|| Instant::now() + REQUEST_TIMEOUT);
-        while let Some((header, received_signal, length)) = self.receive_until(channel, deadline)? {
-            if header & 3 == 0 {
-                self.answer(header, received_signal, length, |reply| {
-                    channel.send(reply).map(|()| true)
+        while let Some(packet) = self.receive_until(channel, deadline)? {
+            if packet.is_command() {
+                self.answer(packet, |reply| {
+                    channel.send(reply, SignalWrite::Normal).map(|()| true)
                 })?;
-            } else if header >> 4 == label && received_signal == signal {
-                let payload = &self.packet[2..length];
-                tracing::debug!(label, signal, accepted = header & 3 == 2, "AVDTP response");
-                if header & 3 == 2 {
+            } else if packet.header >> 4 == label && packet.signal == signal {
+                let payload = &self.packet[2..packet.length];
+                tracing::debug!(
+                    label,
+                    signal,
+                    accepted = packet.header & 3 == 2,
+                    "AVDTP response"
+                );
+                if packet.header & 3 == 2 {
                     return Ok(payload.to_vec());
                 }
                 return Err(io::Error::other(Rejection {
@@ -422,7 +416,7 @@ impl State {
         &mut self,
         channel: &mut dyn Signaling,
         deadline: Instant,
-    ) -> io::Result<Option<(u8, u8, usize)>> {
+    ) -> io::Result<Option<SignalPacket>> {
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
             return Ok(None);
@@ -434,7 +428,7 @@ impl State {
         &mut self,
         channel: &mut dyn Signaling,
         timeout: Duration,
-    ) -> io::Result<Option<(u8, u8, usize)>> {
+    ) -> io::Result<Option<SignalPacket>> {
         let received = channel.receive(&mut self.packet, timeout);
         let Some(length) = self.signaling_io(received)? else {
             return Ok(None);
@@ -448,14 +442,20 @@ impl State {
                 "this prototype does not handle fragmented AVDTP signaling",
             ));
         }
-        Ok(Some((header, self.packet[1] & 0x3f, length)))
+        Ok(Some(SignalPacket {
+            header,
+            signal: self.packet[1] & 0x3f,
+            length,
+        }))
     }
 
     fn answer(
         &mut self,
-        header: u8,
-        signal: u8,
-        length: usize,
+        SignalPacket {
+            header,
+            signal,
+            length,
+        }: SignalPacket,
         send: impl FnOnce(&[u8]) -> io::Result<bool>,
     ) -> io::Result<bool> {
         let body = &self.packet[2..length];
@@ -585,11 +585,13 @@ mod tests {
     #[derive(Default)]
     struct Peer {
         sent: RefCell<Vec<Vec<u8>>>,
+        writes: RefCell<Vec<SignalWrite>>,
         incoming: VecDeque<io::Result<Vec<u8>>>,
     }
 
     impl Signaling for Peer {
-        fn send(&self, packet: &[u8]) -> io::Result<()> {
+        fn send(&self, packet: &[u8], mode: SignalWrite) -> io::Result<()> {
+            self.writes.borrow_mut().push(mode);
             self.sent.borrow_mut().push(packet.to_vec());
             Ok(())
         }
@@ -629,6 +631,23 @@ mod tests {
         let mut state = configured(true, false);
         state.open_endpoint().streaming = true;
         state
+    }
+
+    #[test]
+    fn teardown_drains_pending_reply_before_close_or_abort() -> io::Result<()> {
+        for (open, signal) in [(true, CLOSE), (false, ABORT)] {
+            let mut state = configured(open, true);
+            let mut peer = Peer::default();
+            state.pending_reply = Some(vec![0x42, 0x0d]);
+            peer.incoming.push_back(Ok(vec![2, signal]));
+            state.finish(&mut peer, Ok(()))?;
+            assert_eq!(
+                peer.sent.into_inner(),
+                [vec![0x42, 0x0d], vec![0, signal, REMOTE_SEID]]
+            );
+            assert_eq!(peer.writes.into_inner(), [SignalWrite::Teardown; 2]);
+        }
+        Ok(())
     }
 
     #[test]

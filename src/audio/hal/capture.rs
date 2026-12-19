@@ -66,6 +66,14 @@ impl HalCapture {
         self.input.next_fetch()
     }
 
+    pub(in crate::audio) fn discard_buffered(&mut self) -> Result<(), OSStatus> {
+        self.input.discard_buffered();
+        if let Some(resampler) = &mut self.resampler {
+            resampler.converter.reset()?;
+        }
+        Ok(())
+    }
+
     pub(in crate::audio) fn read(
         &mut self,
         buffer: &mut BlockBuffer,

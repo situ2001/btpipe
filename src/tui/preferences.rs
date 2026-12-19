@@ -1,4 +1,7 @@
-use crate::{audio::encoder::ldac::BitrateMode, playback::StreamConfig};
+use crate::{
+    audio::encoder::ldac::{Bitrate, BitrateMode},
+    playback::StreamConfig,
+};
 use objc2::AnyThread;
 use objc2_foundation::{NSString, NSUserDefaults};
 use std::{collections::HashMap, io};
@@ -53,8 +56,7 @@ impl Preferences {
     }
 
     pub(super) fn follow_source_rate(&self) -> bool {
-        self.0
-            .boolForKey(&NSString::from_str(FOLLOW_SOURCE_RATE))
+        self.0.boolForKey(&NSString::from_str(FOLLOW_SOURCE_RATE))
     }
 
     pub(super) fn set_follow_source_rate(&self, enabled: bool) {
@@ -101,8 +103,12 @@ fn decode_profiles(raw: &str) -> HashMap<String, StreamConfig> {
     profiles
         .into_iter()
         .filter_map(|(address, mut profile)| {
-            // A legacy ABR floor has no equivalent ceiling. Keep the other settings.
-            if profile["bitrate"].get("AutoMin").is_some() {
+            // Keep other settings when migrating legacy ABR floors and retired presets.
+            if profile["bitrate"].get("AutoMin").is_some()
+                || profile["bitrate"]["Fixed"]
+                    .as_u64()
+                    .is_some_and(|kbps| kbps < u64::from(Bitrate::MQ.kbps()))
+            {
                 profile["bitrate"] = serde_json::json!(BitrateMode::Auto);
             }
             let mut config: StreamConfig = serde_json::from_value(profile).ok()?;
@@ -134,7 +140,10 @@ mod tests {
             "AA": {"sample_rate":"Hz96000","bit_depth":"S24","bitrate":{"AutoMin":660},
                    "channel_mode":"DualChannel","crossfeed":"Bs2b"},
             "BB": {"sample_rate":"Hz48000","bit_depth":"S16","bitrate":{"Fixed":492}},
-            "CC": {"sample_rate":"Hz44100","bit_depth":"Float32","bitrate":{"Fixed":660}}
+            "CC": {"sample_rate":"Hz44100","bit_depth":"Float32","bitrate":{"Fixed":660}},
+            "DD": {"sample_rate":"Hz48000","bit_depth":"S16","bitrate":{"AutoMax":330}},
+            "EE": {"sample_rate":"Hz48000","bit_depth":"S16","bitrate":{"AutoMax":990}},
+            "FF": {"sample_rate":"Hz48000","bit_depth":"S16","bitrate":{"Fixed":282}}
         }"#,
         );
         assert_eq!(
@@ -149,6 +158,9 @@ mod tests {
         );
         assert_eq!(profiles["BB"].bitrate, BitrateMode::Auto);
         assert_eq!(profiles["BB"].bit_depth, BitDepth::S16);
+        assert_eq!(profiles["DD"].bitrate, BitrateMode::Fixed(Bitrate::MQ));
+        assert_eq!(profiles["EE"].bitrate, BitrateMode::Auto);
+        assert_eq!(profiles["FF"].bit_depth, BitDepth::S16);
         assert_eq!(profiles["CC"].bitrate, BitrateMode::Fixed(Bitrate::SQ));
     }
 
@@ -165,7 +177,7 @@ mod tests {
         let compact = StreamConfig {
             sample_rate: SampleRate::Hz44100,
             bit_depth: BitDepth::S24,
-            bitrate: BitrateMode::AutoMax(Bitrate::SQ),
+            bitrate: BitrateMode::AutoSq,
             ..StreamConfig::default()
         };
         profiles.insert("AA-BB-CC-DD-EE-01".to_owned(), high_res);

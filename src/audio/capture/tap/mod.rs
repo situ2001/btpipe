@@ -85,8 +85,15 @@ impl ProcessTap {
         self.output_rate = output_rate;
         self.converter = converter_for_rates(self.input_rate, output_rate)
             .map_err(|status| status_error("create PCM converter", status))?;
-        let target = backlog_frames(self.input_rate, TARGET_BACKLOG_SECONDS);
-        let _ = trim_backlog(&mut self.input.consumer, target, target);
+        Ok(())
+    }
+
+    pub(super) fn discard_buffered(&mut self) -> Result<(), OSStatus> {
+        self.overflowed.store(false, Ordering::Release);
+        drain_all(&mut self.input.consumer);
+        if let Some(converter) = &mut self.converter {
+            converter.reset()?;
+        }
         Ok(())
     }
 

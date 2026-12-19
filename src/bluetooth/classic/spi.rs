@@ -5,7 +5,7 @@ use crate::{
     run_loop,
 };
 use block2::{Block, RcBlock};
-use dispatch2::DispatchQueue;
+use dispatch2::{DispatchQueue, DispatchRetained};
 use objc2::{
     encode::{EncodeArguments, EncodeReturn},
     msg_send,
@@ -60,7 +60,35 @@ fn permission_error() -> io::Error {
     )
 }
 
-fn manager(check_owner: impl Fn() -> io::Result<()>) -> io::Result<Retained<NSObject>> {
+struct Manager {
+    raw: Retained<NSObject>,
+    queue: DispatchRetained<DispatchQueue>,
+}
+
+// SAFETY: After initialization, manager messages run exclusively on its serial
+// queue. The owner can transfer the strong reference and release it on drop.
+unsafe impl Send for Manager {}
+
+impl Manager {
+    fn sync<T: Send>(&mut self, work: impl FnOnce(&NSObject) -> T + Send) -> T {
+        let queue = self.queue.clone();
+        let mut result = None;
+        let output = &mut result;
+        queue.exec_sync(move || {
+            *output = Some(autoreleasepool(|_| work(self.object())));
+        });
+        let Some(value) = result else {
+            unreachable!("dispatch_sync completed without running its block")
+        };
+        value
+    }
+
+    fn object(&self) -> &NSObject {
+        &self.raw
+    }
+}
+
+fn manager(check_owner: impl Fn() -> io::Result<()>) -> io::Result<Manager> {
     let class = class(c"CBClassicManager")?;
     verify::<(&DispatchQueue, &Options), *mut NSObject>(class, sel!(initWithQueue:options:))?;
     let queue = DispatchQueue::new("dev.btpipe.classic", None);
@@ -71,56 +99,71 @@ fn manager(check_owner: impl Fn() -> io::Result<()>) -> io::Result<Retained<NSOb
         msg_send![allocated, initWithQueue: &*queue, options: &*options]
     };
     let manager = manager.ok_or_else(|| io::Error::other("no Bluetooth Classic manager"))?;
-    wait_for_access(&manager, check_owner)?;
+    let mut manager = Manager {
+        raw: manager,
+        queue,
+    };
+    wait_for_access(&mut manager, check_owner)?;
     Ok(manager)
 }
 
-fn wait_for_access(manager: &NSObject, check_owner: impl Fn() -> io::Result<()>) -> io::Result<()> {
+fn wait_for_access(
+    manager: &mut Manager,
+    check_owner: impl Fn() -> io::Result<()>,
+) -> io::Result<()> {
     // CBManagerState from CoreBluetooth/CBManager.h.
     const UNSUPPORTED: isize = 2;
     const UNAUTHORIZED: isize = 3;
     const POWERED_OFF: isize = 4;
 
-    let class = manager.class();
-    verify::<(), isize>(class, sel!(state))?;
-    verify::<(), ()>(class, sel!(checkForTCC))?;
-    verify::<(), Bool>(class, sel!(tccComplete))?;
-    verify::<(), Bool>(class, sel!(tccApproved))?;
+    manager.sync(|manager| {
+        let class = manager.class();
+        verify::<(), isize>(class, sel!(state))?;
+        verify::<(), ()>(class, sel!(checkForTCC))?;
+        verify::<(), Bool>(class, sel!(tccComplete))?;
+        verify::<(), Bool>(class, sel!(tccApproved))
+    })?;
     let deadline = Instant::now() + REQUEST_TIMEOUT;
     let mut checking = false;
     loop {
         check_owner()?;
-        // SAFETY: The manager stays alive across these checked, no-argument calls.
-        unsafe {
-            let state: isize = msg_send![manager, state];
-            match state {
-                UNSUPPORTED => {
-                    return Err(io::Error::new(
-                        io::ErrorKind::Unsupported,
-                        "Bluetooth Classic is unavailable",
-                    ));
+        let authorized = manager.sync(|manager| {
+            // SAFETY: The manager stays alive across these checked, no-argument calls.
+            unsafe {
+                let state: isize = msg_send![manager, state];
+                match state {
+                    UNSUPPORTED => {
+                        return Err(io::Error::new(
+                            io::ErrorKind::Unsupported,
+                            "Bluetooth Classic is unavailable",
+                        ));
+                    }
+                    UNAUTHORIZED => return Err(permission_error()),
+                    POWERED_OFF => {
+                        return Err(io::Error::new(
+                            io::ErrorKind::NotConnected,
+                            "Bluetooth is powered off",
+                        ));
+                    }
+                    POWERED_ON if !checking => {
+                        // PoweredOn alone does not authorize peer queries on a new manager.
+                        let _: () = msg_send![manager, checkForTCC];
+                        checking = true;
+                    }
+                    _ => {}
                 }
-                UNAUTHORIZED => return Err(permission_error()),
-                POWERED_OFF => {
-                    return Err(io::Error::new(
-                        io::ErrorKind::NotConnected,
-                        "Bluetooth is powered off",
-                    ));
+                if checking && msg_send![manager, tccComplete] {
+                    return if msg_send![manager, tccApproved] {
+                        Ok(true)
+                    } else {
+                        Err(permission_error())
+                    };
                 }
-                POWERED_ON if !checking => {
-                    // PoweredOn alone does not authorize peer queries on a new manager.
-                    let _: () = msg_send![manager, checkForTCC];
-                    checking = true;
-                }
-                _ => {}
             }
-            if checking && msg_send![manager, tccComplete] {
-                return if msg_send![manager, tccApproved] {
-                    Ok(())
-                } else {
-                    Err(permission_error())
-                };
-            }
+            Ok(false)
+        })?;
+        if authorized {
+            return Ok(());
         }
         if Instant::now() >= deadline {
             return Err(io::Error::new(
@@ -132,24 +175,25 @@ fn wait_for_access(manager: &NSObject, check_owner: impl Fn() -> io::Result<()>)
     }
 }
 
-// The dispatch queue and Objective-C objects stay on the inventory thread.
 // Reuse an authorized manager until the controller or a peer query fails.
 #[derive(Default)]
 pub(crate) struct DeviceInventory {
-    manager: Option<Retained<NSObject>>,
+    manager: Option<Manager>,
 }
 
 impl DeviceInventory {
     pub(crate) fn refresh(&mut self) -> io::Result<Vec<Device>> {
-        autoreleasepool(|_| {
-            let manager = match self.manager.take() {
-                Some(manager) if ready(&manager) => manager,
-                _ => manager(crate::stream_wake::check_stop)?,
-            };
-            let devices = paired_peers(&manager)?;
-            self.manager = Some(manager);
-            Ok(devices)
-        })
+        let cached = self
+            .manager
+            .take()
+            .and_then(|mut manager| manager.sync(ready).then_some(manager));
+        let mut manager = match cached {
+            Some(manager) => manager,
+            None => autoreleasepool(|_| manager(crate::stream_wake::check_stop))?,
+        };
+        let devices = manager.sync(paired_peers)?;
+        self.manager = Some(manager);
+        Ok(devices)
     }
 }
 
@@ -164,28 +208,50 @@ fn ready(manager: &NSObject) -> bool {
 fn paired_peers(manager: &NSObject) -> io::Result<Vec<Device>> {
     let options = Options::new();
     verify::<(&Options,), *mut NSObject>(manager.class(), sel!(retrievePairedPeersWithOptions:))?;
-    // SAFETY: The checked selector returns an autoreleased NSArray of CBClassicPeer.
-    let peers: Option<Retained<NSArray<NSObject>>> =
+    // SAFETY: The checked selector returns a nullable object. Check its class below.
+    let peers: Option<Retained<NSObject>> =
         unsafe { msg_send![manager, retrievePairedPeersWithOptions: &*options] };
     let peers = peers
         .ok_or_else(|| io::Error::other("could not retrieve paired Bluetooth Classic devices"))?;
+    let peers = peers.downcast::<NSArray>().map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "expected an array of Classic peers",
+        )
+    })?;
     let mut devices = Vec::with_capacity(peers.len());
     for peer in peers.to_vec() {
+        let peer = peer
+            .downcast::<NSObject>()
+            .map_err(|_| io::Error::other("unexpected Classic peer object"))?;
         verify_peer(&peer)?;
         verify::<(), *mut NSObject>(peer.class(), sel!(addressString))?;
         verify::<(), *mut NSObject>(peer.class(), sel!(name))?;
-        // SAFETY: Both checked getters return nullable NSString objects.
-        let (address, name): (Option<Retained<NSString>>, Option<Retained<NSString>>) =
+        // SAFETY: The checked getters return nullable objects.
+        let (address, name): (Option<Retained<NSObject>>, Option<Retained<NSObject>>) =
             unsafe { (msg_send![&*peer, addressString], msg_send![&*peer, name]) };
-        if let Some(address) = address {
+        if let Some(address) = peer_string(address)? {
             devices.push(Device {
-                address: address.to_string().replace(':', "-").to_ascii_lowercase(),
-                name: name.map_or_else(String::new, |name| name.to_string()),
+                address: crate::bluetooth::device_address(&address),
+                name: peer_string(name)?.unwrap_or_default(),
                 connected: connected(&peer)?,
             });
         }
     }
     Ok(devices)
+}
+
+fn peer_string(value: Option<Retained<NSObject>>) -> io::Result<Option<String>> {
+    value
+        .map(|object| {
+            object
+                .downcast::<NSString>()
+                .map(|string| string.to_string())
+                .map_err(|_| {
+                    io::Error::new(io::ErrorKind::InvalidData, "expected a Classic peer string")
+                })
+        })
+        .transpose()
 }
 
 fn verify_peer(peer: &NSObject) -> io::Result<()> {
@@ -203,54 +269,78 @@ fn connected(peer: &NSObject) -> io::Result<bool> {
 }
 
 pub(super) struct Peer {
-    peer: Retained<NSObject>,
-    manager: Retained<NSObject>,
+    state: PeerState,
+    manager: Manager,
 }
 
+struct PeerState {
+    raw: Retained<NSObject>,
+    callback: Option<RcBlock<dyn Fn(*mut NSObject, isize)>>,
+}
+
+// SAFETY: The peer and its callback slot are only accessed on the manager
+// queue. The block captures only a SyncSender and the PSM.
+unsafe impl Send for PeerState {}
+
 impl Peer {
+    fn sync<T: Send>(&mut self, work: impl FnOnce(&NSObject, &mut PeerState) -> T + Send) -> T {
+        let state = &mut self.state;
+        self.manager.sync(|manager| work(manager, state))
+    }
+
     pub(super) fn lookup(
         address: &str,
         check_owner: impl Fn() -> io::Result<()>,
     ) -> io::Result<Self> {
         check_owner()?;
-        let manager = manager(&check_owner)?;
+        let mut manager = manager(&check_owner)?;
         check_owner()?;
-        let address = NSString::from_str(address);
-        verify::<(&NSString,), *mut NSObject>(manager.class(), sel!(retrievePeerWithAddress:))?;
-        // SAFETY: The checked selector takes a colon-separated address and returns a nullable peer.
-        let peer: Option<Retained<NSObject>> =
-            unsafe { msg_send![&*manager, retrievePeerWithAddress: &*address] };
-        let peer = peer.ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::NotConnected,
-                "no Bluetooth Classic peer for address",
-            )
+        let state = manager.sync(|manager| {
+            let address = NSString::from_str(address);
+            verify::<(&NSString,), *mut NSObject>(manager.class(), sel!(retrievePeerWithAddress:))?;
+            // SAFETY: The checked selector takes a colon-separated address and returns a nullable peer.
+            let peer: Option<Retained<NSObject>> =
+                unsafe { msg_send![manager, retrievePeerWithAddress: &*address] };
+            let peer = peer.ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::NotConnected,
+                    "no Bluetooth Classic peer for address",
+                )
+            })?;
+            verify_peer(&peer)?;
+            Ok::<_, io::Error>(PeerState {
+                raw: peer,
+                callback: None,
+            })
         })?;
-        verify_peer(&peer)?;
-        Ok(Self { peer, manager })
+        Ok(Self { state, manager })
     }
 
-    pub(super) fn connected(&self) -> io::Result<bool> {
-        connected(&self.peer)
+    pub(super) fn connected(&mut self) -> io::Result<bool> {
+        self.sync(|_, state| connected(&state.raw))
     }
 
-    pub(super) fn connect(&self) -> io::Result<()> {
-        verify::<(&NSObject, &Options), ()>(self.manager.class(), sel!(connectPeer:options:))?;
-        let options = Options::new();
-        // SAFETY: This manager owns the peer. The channel owner waits for HAL publication.
-        unsafe {
-            let _: () = msg_send![&*self.manager, connectPeer: &*self.peer, options: &*options];
-        }
-        Ok(())
+    pub(super) fn connect(&mut self) -> io::Result<()> {
+        self.sync(|manager, state| {
+            verify::<(&NSObject, &Options), ()>(manager.class(), sel!(connectPeer:options:))?;
+            let options = Options::new();
+            // SAFETY: This manager owns the peer. The channel owner waits for HAL publication.
+            unsafe {
+                let _: () = msg_send![manager, connectPeer: &*state.raw, options: &*options];
+            }
+            Ok(())
+        })
     }
 
-    pub(super) fn cancel(&self) -> io::Result<()> {
-        verify::<(&NSObject, Bool), ()>(self.manager.class(), sel!(cancelPeerConnection:force:))?;
-        // SAFETY: The peer belongs to this manager and stays live through cancellation.
-        unsafe {
-            let _: () = msg_send![&*self.manager, cancelPeerConnection: &*self.peer, force: true];
-        }
-        Ok(())
+    pub(super) fn cancel(&mut self) -> io::Result<()> {
+        self.sync(|manager, state| {
+            verify::<(&NSObject, Bool), ()>(manager.class(), sel!(cancelPeerConnection:force:))?;
+            // SAFETY: The peer belongs to this manager and stays live through cancellation.
+            unsafe {
+                let _: () = msg_send![manager, cancelPeerConnection: &*state.raw, force: true];
+            }
+            Ok(())
+        })
     }
 }
 
@@ -313,37 +403,42 @@ impl Channel {
 
 impl Peer {
     pub(super) fn open(
-        &self,
+        &mut self,
         psm: u16,
         check_owner: impl Fn() -> io::Result<()>,
     ) -> io::Result<Channel> {
-        let peer = &*self.peer;
-        verify::<(&Completion,), ()>(peer.class(), sel!(setConnectL2CAPCallback:))?;
-        verify::<(u16,), ()>(peer.class(), sel!(openL2CAPChannel:))?;
+        let receiver = self.sync(|_, state| {
+            let peer = &*state.raw;
+            verify::<(&Completion,), ()>(peer.class(), sel!(setConnectL2CAPCallback:))?;
+            verify::<(u16,), ()>(peer.class(), sel!(openL2CAPChannel:))?;
 
-        let (sender, receiver) = mpsc::sync_channel(1);
-        // The selector encodes the block as @? only. Its observed parameters
-        // are CBL2CAPChannel * (nullable) and NSInteger status.
-        let callback: RcBlock<dyn Fn(*mut NSObject, isize)> = RcBlock::new(move |raw, status| {
-            let result = if status != 0 {
-                Err(io::Error::new(
-                    io::ErrorKind::NotConnected,
-                    format!("CoreBluetooth open PSM {psm}, status {status}"),
-                ))
-            } else {
-                // SAFETY: The framework lends a nullable object for the callback.
-                unsafe { Retained::retain(raw) }
-                    .ok_or_else(|| io::Error::other("missing Classic channel"))
-                    .and_then(|channel| Channel::from_callback(channel, psm))
-            };
-            let _ = sender.try_send(result);
-        });
-        // SAFETY: Both signatures were verified. This isolated process owns the
-        // peer's callback slot, and the block owns its sender across queue hops.
-        unsafe {
-            let _: () = msg_send![peer, setConnectL2CAPCallback: &*callback];
-            let _: () = msg_send![peer, openL2CAPChannel: psm];
-        }
+            let (sender, receiver) = mpsc::sync_channel(1);
+            // The selector encodes the block as @? only. Its observed parameters
+            // are CBL2CAPChannel * (nullable) and NSInteger status.
+            let callback: RcBlock<dyn Fn(*mut NSObject, isize)> =
+                RcBlock::new(move |raw, status| {
+                    let result = if status != 0 {
+                        Err(io::Error::new(
+                            io::ErrorKind::NotConnected,
+                            format!("CoreBluetooth open PSM {psm}, status {status}"),
+                        ))
+                    } else {
+                        // SAFETY: The framework lends a nullable object for the callback.
+                        unsafe { Retained::retain(raw) }
+                            .ok_or_else(|| io::Error::other("missing Classic channel"))
+                            .and_then(|channel| Channel::from_callback(channel, psm))
+                    };
+                    let _ = sender.try_send(result);
+                });
+            // SAFETY: Both signatures were verified. This isolated process owns the
+            // peer's callback slot, and the block owns its sender across queue hops.
+            unsafe {
+                let _: () = msg_send![peer, setConnectL2CAPCallback: &*callback];
+                let _: () = msg_send![peer, openL2CAPChannel: psm];
+            }
+            state.callback = Some(callback);
+            Ok::<_, io::Error>(receiver)
+        })?;
         let result = loop {
             match receiver.try_recv() {
                 Ok(result) => break result,
@@ -355,10 +450,32 @@ impl Peer {
             }
             run_loop::wait_until(Instant::now() + Duration::from_millis(5));
         };
-        // SAFETY: The setter accepts nil. Unregister on success and cancellation.
-        unsafe {
-            let _: () = msg_send![peer, setConnectL2CAPCallback: None::<&Completion>];
-        }
+        self.sync(|_, state| {
+            // SAFETY: The setter accepts nil. Unregister on success and cancellation.
+            unsafe {
+                let _: () = msg_send![&*state.raw, setConnectL2CAPCallback: None::<&Completion>];
+            }
+            state.callback = None;
+        });
         result
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn peer_strings_check_the_runtime_class_and_allow_nil() -> io::Result<()> {
+        assert_eq!(peer_string(None)?, None);
+        assert_eq!(
+            peer_string(Some(NSString::from_str("Headset").into_super()))?.as_deref(),
+            Some("Headset")
+        );
+        assert!(
+            peer_string(Some(NSObject::new()))
+                .is_err_and(|error| error.kind() == io::ErrorKind::InvalidData)
+        );
+        Ok(())
     }
 }

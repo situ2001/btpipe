@@ -120,15 +120,14 @@ impl Driver<'_, '_> {
         Ok(!matches!(ready, MediaReady::Stop))
     }
 
-    /// Exclude a peer-initiated SUSPEND and subsequent START from ABR timing.
+    /// A peer SUSPEND cancels the pending packet. Only fresh PCM can restart playback.
     pub(crate) fn submit(&mut self, packet: &[u8]) -> Submission {
-        let mut started = Instant::now();
+        let started = Instant::now();
         let media = &mut *self.media;
         let submission = media.channel.send_live(packet, |wait| {
             let ready = turn(media.state, media.signal, self.wake, Wait::Media(wait))?;
             if media.state.is_suspended() {
-                media.state.resume(media.signal)?;
-                started = Instant::now();
+                return Ok(MediaReady::Stop);
             }
             Ok(ready)
         });
@@ -196,9 +195,9 @@ fn turn(
             state.service_ready_signal(signal)?;
         }
         return Ok(if ready & MEDIA != 0 {
-            MediaReady::Empty
+            MediaReady::Writable
         } else {
-            MediaReady::Pending
+            MediaReady::Busy
         });
     }
 }

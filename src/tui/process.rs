@@ -7,6 +7,7 @@ use clap::ValueEnum;
 use std::{
     env,
     io::{self, BufRead, BufReader, Write},
+    os::unix::process::CommandExt,
     process::{Child, Command, ExitStatus, Stdio},
     sync::mpsc::{self, Receiver, TryRecvError},
     thread,
@@ -58,14 +59,12 @@ impl Worker {
                 Input::Hal => "hal",
                 Input::Tap => "tap",
             });
-            let bitrate = match options.stream.bitrate {
+            let mode = options.stream.bitrate;
+            let kbps = mode.ceiling().kbps_at(options.stream.sample_rate);
+            let bitrate = match mode {
                 BitrateMode::Auto => "auto".to_owned(),
-                BitrateMode::AutoMax(ceiling) => {
-                    format!("auto-max:{}", ceiling.kbps_at(options.stream.sample_rate))
-                }
-                BitrateMode::Fixed(bitrate) => {
-                    bitrate.kbps_at(options.stream.sample_rate).to_string()
-                }
+                BitrateMode::AutoSq => format!("auto-max:{kbps}"),
+                BitrateMode::Fixed(_) => kbps.to_string(),
             };
             let Some(depth) = options.stream.bit_depth.to_possible_value() else {
                 unreachable!("all PCM formats have CLI values");
@@ -91,6 +90,8 @@ impl Worker {
             }
         }
         let mut child = command
+            .process_group(0)
+            .env(crate::bluetooth::WORKER_GROUP, "1")
             .arg("--")
             .arg(address)
             .stdin(if operation == Operation::Stream {
@@ -177,10 +178,40 @@ impl Drop for Worker {
     fn drop(&mut self) {
         // Normal completion has already reaped the child in poll(). The TUI
         // also drops the worker on forced quit, when SIGTERM has not worked.
-        if let Ok(None) = self.child.try_wait()
-            && self.child.kill().is_ok()
-        {
-            let _ = self.child.wait();
+        if let Ok(None) = self.child.try_wait() {
+            // SAFETY: The unreaped worker leads a private group containing its
+            // Classic channel owners. SIGTERM above only targets the worker.
+            if unsafe { libc::killpg(self.child.id().cast_signed(), libc::SIGKILL) } == 0 {
+                let _ = self.child.wait();
+            }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::process::ExitStatusExt;
+
+    #[test]
+    fn forced_quit_reaches_blocked_members_of_the_worker_group() -> io::Result<()> {
+        let child = Command::new("/bin/sleep")
+            .arg("5")
+            .process_group(0)
+            .spawn()?;
+        let group = child.id().cast_signed();
+        let worker = Worker {
+            child,
+            events: mpsc::channel().1,
+            route_on_capture: false,
+            output_route: None,
+        };
+        let mut owner = Command::new("/bin/sleep")
+            .arg("5")
+            .process_group(group)
+            .spawn()?;
+        drop(worker);
+        assert_eq!(owner.wait()?.signal(), Some(libc::SIGKILL));
+        Ok(())
     }
 }

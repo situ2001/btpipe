@@ -8,7 +8,7 @@ use super::{
 };
 use crate::{
     audio::capture::{CaptureOptions, Input, SystemAudio},
-    bluetooth::avdtp::transport_failed,
+    bluetooth::transport_failed,
     stream_wake::{self, StreamWake},
 };
 use std::{
@@ -44,6 +44,19 @@ struct StreamState {
     options: StreamOptions,
     sent: Duration,
     trend_started: Option<Instant>,
+    retry_delay: Option<Duration>,
+}
+
+const INITIAL_RETRY: Duration = Duration::from_secs(1);
+
+impl StreamState {
+    fn connected(&mut self) {
+        self.retry_delay.get_or_insert(INITIAL_RETRY);
+    }
+
+    fn capture_ready(&mut self) {
+        self.retry_delay = Some(INITIAL_RETRY);
+    }
 }
 
 fn recover(
@@ -52,35 +65,26 @@ fn recover(
     mut attempt: impl FnMut(&mut StreamState, &mut dyn FnMut(Event)) -> io::Result<()>,
     mut wait: impl FnMut(Duration) -> io::Result<()>,
 ) -> io::Result<()> {
-    const INITIAL: Duration = Duration::from_secs(1);
     const MAX: Duration = Duration::from_secs(8);
     let mut state = StreamState {
         options,
         sent: Duration::ZERO,
         trend_started: None,
+        retry_delay: None,
     };
-    let mut delay = None;
+    stream_wake::check_stop()?;
+    report(Event::Connecting);
     loop {
-        stream_wake::check_stop()?;
-        let reconnecting = delay.is_some();
-        let result = attempt(&mut state, &mut |event| {
-            match event {
-                Event::Connecting if reconnecting => return,
-                // Opening signaling enables retry. Only resumed capture resets backoff.
-                Event::Negotiating => {
-                    delay.get_or_insert(INITIAL);
-                }
-                Event::CaptureReady { .. } => delay = Some(INITIAL),
-                _ => {}
-            }
-            report(event);
-        });
+        let result = attempt(&mut state, report);
         let Err(error) = result else {
             report(Event::Closed { sent: state.sent });
             return Ok(());
         };
         stream_wake::check_stop()?;
-        let Some(retry_in) = delay.filter(|_| options.reconnect && transport_failed(&error)) else {
+        let Some(retry_in) = state
+            .retry_delay
+            .filter(|_| options.reconnect && transport_failed(&error))
+        else {
             return Err(error);
         };
         report(Event::Reconnecting {
@@ -88,7 +92,8 @@ fn recover(
             retry_in,
         });
         wait(retry_in)?;
-        delay = Some((retry_in * 2).min(MAX));
+        state.retry_delay = Some((retry_in * 2).min(MAX));
+        stream_wake::check_stop()?;
     }
 }
 
@@ -113,8 +118,11 @@ fn stream(
     wake: &StreamWake,
     report: &mut dyn FnMut(Event),
 ) -> io::Result<()> {
+    let mut link = PlaybackLink::connect(query, takeover, || {
+        state.connected();
+        report(Event::Negotiating);
+    })?;
     let options = &mut state.options;
-    let mut link = PlaybackLink::connect(query, takeover, report)?;
     let rates = link.available_rates();
     let modes = link.available_channel_modes();
     report(Event::AvailableRates(rates.clone()));
@@ -124,11 +132,12 @@ fn stream(
     }
     let follow_rate = options.follow_rate;
     let auto_output = options.auto_output;
-    let mut remote = None;
     let mut capture: Option<SystemAudio> = None;
+    // Drop AVRCP and its volume listener before releasing the HAL device.
+    let mut remote = None;
 
     loop {
-        let config = options.config;
+        let config = state.options.config;
         let reconfigure = link.with_stream(
             config,
             report,
@@ -175,13 +184,14 @@ fn stream(
                 if starting_capture
                     && let Some(next) = inputs.follow_source(config, capture.source_rate_hz())
                 {
-                    options.config = next;
+                    state.options.config = next;
                     return Ok(true);
                 }
-                let trends = options.telemetry.then(|| {
+                let trends = state.options.telemetry.then(|| {
                     let started = *state.trend_started.get_or_insert_with(Instant::now);
                     StreamTrends::new(started, config.sample_rate)
                 });
+                state.capture_ready();
                 report(Event::CaptureReady {
                     input,
                     source_rate_hz: capture.source_rate_hz(),
@@ -192,15 +202,15 @@ fn stream(
                     encoder,
                     report,
                     state.sent,
-                    options.telemetry,
+                    state.options.telemetry,
                     trends,
                 );
                 let result = output.run(media, capture, delay, wake, &inputs);
                 // Keep accepted live edits even if the next send or CLOSE fails.
                 state.sent = output.sent_duration();
-                options.config = output.config();
+                state.options.config = output.config();
                 if let Some(next) = result? {
-                    options.config = next;
+                    state.options.config = next;
                     return Ok(true);
                 }
                 Ok(false)
@@ -246,10 +256,9 @@ mod tests {
                     ..options()
                 },
                 &mut |_| {},
-                |_, report| {
-                    report(Event::Connecting);
+                |state, _| {
                     if connected {
-                        report(Event::Negotiating);
+                        state.connected();
                     }
                     Err(kind.into())
                 },
@@ -276,7 +285,6 @@ mod tests {
             &mut |event| events.push(event),
             |state, report| {
                 attempts += 1;
-                report(Event::Connecting);
                 if attempts > 1 {
                     assert_eq!(state.options.config, latest);
                     assert_eq!(state.sent.as_secs(), 12);
@@ -284,6 +292,7 @@ mod tests {
                 if attempts == 2 {
                     return Err(ErrorKind::ConnectionRefused.into());
                 }
+                state.connected();
                 report(Event::Negotiating);
                 match attempts {
                     1 => {
@@ -293,10 +302,7 @@ mod tests {
                     }
                     3..=5 => Err(ErrorKind::TimedOut.into()),
                     6 => {
-                        report(Event::CaptureReady {
-                            input: Input::Hal,
-                            source_rate_hz: 96000,
-                        });
+                        state.capture_ready();
                         Err(ErrorKind::UnexpectedEof.into())
                     }
                     _ => Ok(()),
@@ -342,7 +348,7 @@ mod tests {
             follow_rate: true,
         };
         let config = StreamConfig {
-            bitrate: BitrateMode::AutoMax(Bitrate::SQ),
+            bitrate: BitrateMode::AutoSq,
             crossfeed: CrossfeedMode::Bs2b,
             ..StreamConfig::default()
         };
@@ -362,10 +368,10 @@ mod tests {
         let result = recover(
             options(),
             &mut |_| {},
-            |_, report| {
+            |state, _| {
                 attempts += 1;
                 assert_eq!(attempts, 1);
-                report(Event::Negotiating);
+                state.connected();
                 Err(ErrorKind::NotConnected.into())
             },
             |_| Err(ErrorKind::Interrupted.into()),

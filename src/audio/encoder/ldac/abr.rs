@@ -88,9 +88,7 @@ impl Abr {
         if self.lag >= MAX_LAG {
             self.lag = Duration::ZERO;
             self.healthy = Duration::ZERO;
-            return Bitrate::presets().find(|preset| {
-                preset.kbps() < current.kbps() && preset.kbps() >= Bitrate::MQ.kbps()
-            });
+            return Bitrate::presets().find(|preset| preset.kbps() < current.kbps());
         }
 
         if current.kbps() >= self.ceiling.kbps() {
@@ -257,7 +255,7 @@ mod tests {
 
     #[test]
     fn auto_max_caps_start_and_recovery_while_preserving_mq_floor() {
-        let mut sq = Link::new(BitrateMode::AutoMax(Bitrate::SQ));
+        let mut sq = Link::new(BitrateMode::AutoSq);
         assert_eq!(sq.stream.target_kbps(), 660);
         assert_eq!(sq.send(|_| READY), None);
         assert_eq!(sq.payload_kbps, 660);
@@ -271,7 +269,7 @@ mod tests {
         assert!(sq.play(3000, |_| READY).is_empty());
         assert_eq!(sq.payload_kbps, 660);
 
-        let mut mq = Link::new(BitrateMode::AutoMax(Bitrate::MQ));
+        let mut mq = Link::new(BitrateMode::Fixed(Bitrate::MQ));
         assert_eq!(mq.stream.target_kbps(), 330);
         assert!(mq.play(1000, overloaded).is_empty());
         assert!(mq.play(3000, |_| READY).is_empty());
