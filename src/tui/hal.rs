@@ -12,9 +12,23 @@ const HAL_DIRECTORY: &str = "/Library/Audio/Plug-Ins/HAL";
 const BUNDLE_NAME: &str = "BTPipeOutput.driver";
 const DRIVER_ARCHIVE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/BTPipeOutput.driver.zip"));
 const DRIVER_CDHASH: &str = include_str!(concat!(env!("OUT_DIR"), "/BTPipeOutput.cdhash"));
+// Capture PIDs after authorization, immediately before signaling the daemon.
+// A successful plug-in lookup is ambiguous while the previous host is alive.
 const RELOAD_COMMAND: &str = r#"
 set -eu
+old_pids=$(/usr/bin/pgrep -x coreaudiod) || [ "$?" -eq 1 ]
 /usr/bin/killall coreaudiod || true
+remaining=40
+for pid in $old_pids; do
+    while kill -0 "$pid" 2>/dev/null; do
+        if [ "$remaining" -eq 0 ]; then
+            echo "Timed out waiting for coreaudiod to exit." >&2
+            exit 1
+        fi
+        /bin/sleep 0.2
+        remaining=$((remaining - 1))
+    done
+done
 "#;
 const INSTALL_COMMAND: &str = r#"
 set -eu
@@ -33,13 +47,11 @@ bundle=$stage/${destination##*/}
 /usr/bin/codesign --verify --strict --test-requirement "$requirement" "$bundle"
 /bin/rm -rf "$destination"
 /bin/mv "$bundle" "$destination"
-/usr/bin/killall coreaudiod || true
 "#;
 const UNINSTALL_COMMAND: &str = r#"
 set -eu
 destination=$1
 /bin/rm -rf "$destination"
-/usr/bin/killall coreaudiod || true
 "#;
 const AUTHORIZE: &str = r#"
 on run argv
@@ -225,7 +237,7 @@ pub(super) fn apply(action: HalAction) -> io::Result<()> {
             let requirement = bundled_driver_requirement();
             verify(&source, &requirement)?;
             command
-                .arg(INSTALL_COMMAND)
+                .arg(format!("{INSTALL_COMMAND}{RELOAD_COMMAND}"))
                 .arg(&destination)
                 .arg(source)
                 .arg(requirement);
@@ -235,7 +247,9 @@ pub(super) fn apply(action: HalAction) -> io::Result<()> {
             command.arg(RELOAD_COMMAND);
         }
         HalAction::Uninstall => {
-            command.arg(UNINSTALL_COMMAND).arg(&destination);
+            command
+                .arg(format!("{UNINSTALL_COMMAND}{RELOAD_COMMAND}"))
+                .arg(&destination);
         }
     }
 

@@ -11,8 +11,9 @@ use coreaudio_sys::{
     AudioObjectGetPropertyData, AudioObjectID, AudioObjectSetPropertyData, CFDataGetBytePtr,
     CFDataGetLength, CFDataRef, CFNumberCreate, OSStatus, kAudioDevicePropertyNominalSampleRate,
     kAudioDeviceUnsupportedFormatError, kAudioHardwareBadPropertySizeError,
-    kAudioHardwareIllegalOperationError, kAudioHardwarePropertyDefaultOutputDevice,
-    kAudioObjectSystemObject, kAudioObjectUnknown, kCFNumberIntType, kCFNumberSInt64Type,
+    kAudioHardwareIllegalOperationError, kAudioHardwareNotReadyError,
+    kAudioHardwarePropertyDefaultOutputDevice, kAudioObjectSystemObject, kAudioObjectUnknown,
+    kCFNumberIntType, kCFNumberSInt64Type,
 };
 use dispatch2::{
     _dispatch_source_type_timer, DispatchObject, DispatchQueue, DispatchRetained, DispatchSource,
@@ -24,7 +25,9 @@ use std::{
 };
 
 const BAD_SIZE: OSStatus = kAudioHardwareBadPropertySizeError as OSStatus;
-const FETCH_INTERVAL: Duration = Duration::from_millis(10);
+const MIX_FRAMES: f64 = 512.0;
+const RETRY_INTERVAL: Duration = Duration::from_millis(2);
+const IDLE_INTERVAL: Duration = Duration::from_millis(32);
 const READER_HEARTBEAT_NS: u64 = 2_000_000_000;
 
 fn driver_missing() -> io::Error {
@@ -198,6 +201,36 @@ impl CursorState {
     }
 }
 
+struct FetchSchedule {
+    deadline: Instant,
+    retry: Duration,
+}
+
+impl FetchSchedule {
+    fn new(now: Instant) -> Self {
+        Self {
+            deadline: now,
+            retry: RETRY_INTERVAL,
+        }
+    }
+
+    fn advance(&mut self, now: Instant, frames: u32, sample_rate: f64) {
+        let interval = if frames == 0 {
+            let retry = self.retry;
+            self.retry = (retry * 2).min(IDLE_INTERVAL);
+            retry
+        } else {
+            self.retry = RETRY_INTERVAL;
+            Duration::from_secs_f64(MIX_FRAMES / sample_rate)
+        };
+        // Advance from the scheduled instant so poll rounding and IPC time don't accumulate.
+        self.deadline += interval;
+        if self.deadline <= now {
+            self.deadline = now + interval;
+        }
+    }
+}
+
 pub(super) struct HalInput {
     // Restore default output and stop the heartbeat before releasing the lease.
     _default_output: Option<DefaultOutputGuard>,
@@ -205,7 +238,7 @@ pub(super) struct HalInput {
     _lease: ReaderLease,
     driver: AudioObjectID,
     device: AudioObjectID,
-    next_fetch: Instant,
+    schedule: FetchSchedule,
     state: CursorState,
     sample_rate: f64,
     rate_changed: bool,
@@ -259,7 +292,7 @@ impl HalInput {
             _lease: lease,
             driver,
             device,
-            next_fetch: Instant::now(),
+            schedule: FetchSchedule::new(Instant::now()),
             state: CursorState::new(),
             sample_rate,
             rate_changed: false,
@@ -306,25 +339,18 @@ impl HalInput {
         let mut fetched = None;
         if self.chunk.as_ref().is_none_or(|chunk| chunk.remaining == 0) {
             let now = Instant::now();
-            if now < self.next_fetch {
+            if now < self.schedule.deadline {
                 return Ok((0, None));
             }
-            self.next_fetch = now + FETCH_INTERVAL;
-            let (mut chunk, mut header) = PcmChunk::fetch(self.device, self.state.cursor)?;
-            let decision = self.state.apply_header(&header);
-            if decision.refetch_from_zero {
-                (chunk, header) = PcmChunk::fetch(self.device, 0)?;
-                self.state.apply_refetch(&header);
-            }
-            let rate_changed = (header.sample_rate - self.sample_rate).abs() >= 0.5;
-            if rate_changed {
-                self.sample_rate = header.sample_rate;
-                self.rate_changed = true;
-            }
-            fetched = Some(header.frames);
-            self.chunk = Some(chunk);
-            if decision.discontinuity || rate_changed {
-                self.discontinuity = true;
+            let frames = match self.fetch_chunk() {
+                Ok(frames) => frames,
+                // The driver couldn't get a stable snapshot during WriteMix or reset.
+                Err(status) if status == kAudioHardwareNotReadyError as OSStatus => 0,
+                Err(status) => return Err(status),
+            };
+            self.schedule.advance(now, frames, self.sample_rate);
+            fetched = Some(frames);
+            if self.discontinuity {
                 return Ok((0, fetched));
             }
         }
@@ -334,8 +360,25 @@ impl HalInput {
         ))
     }
 
+    fn fetch_chunk(&mut self) -> Result<u32, OSStatus> {
+        let (mut chunk, mut header) = PcmChunk::fetch(self.device, self.state.cursor)?;
+        let decision = self.state.apply_header(&header);
+        self.discontinuity = decision.discontinuity;
+        if decision.refetch_from_zero {
+            (chunk, header) = PcmChunk::fetch(self.device, 0)?;
+            self.state.apply_refetch(&header);
+        }
+        if (header.sample_rate - self.sample_rate).abs() >= 0.5 {
+            self.sample_rate = header.sample_rate;
+            self.rate_changed = true;
+            self.discontinuity = true;
+        }
+        self.chunk = Some(chunk);
+        Ok(header.frames)
+    }
+
     pub(super) fn next_fetch(&self) -> Instant {
-        self.next_fetch
+        self.schedule.deadline
     }
 }
 
@@ -426,6 +469,32 @@ impl PcmChunk {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fetch_tracks_mix_deadlines_and_backs_off_only_while_idle() {
+        let start = Instant::now();
+        let mut schedule = FetchSchedule::new(start);
+        let cycle = Duration::from_secs_f64(512.0 / 48_000.0);
+        schedule.advance(start + Duration::from_millis(1), 512, 48_000.0);
+        assert_eq!(schedule.deadline, start + cycle);
+        schedule.advance(schedule.deadline, 0, 48_000.0);
+        assert_eq!(schedule.deadline, start + cycle + RETRY_INTERVAL);
+        for _ in 0..5 {
+            let before = schedule.deadline;
+            schedule.advance(before, 0, 48_000.0);
+            assert!(schedule.deadline <= before + IDLE_INTERVAL);
+        }
+        let resume = schedule.deadline;
+        assert!(resume > start + cycle * 6);
+        schedule.advance(resume, 512, 96_000.0);
+        assert_eq!(
+            schedule.deadline,
+            resume + Duration::from_secs_f64(512.0 / 96_000.0)
+        );
+        let before = schedule.deadline;
+        schedule.advance(before, 0, 96_000.0);
+        assert_eq!(schedule.deadline, before + RETRY_INTERVAL);
+    }
 
     fn header(generation: u64, start_sample: u64, frames: u32) -> ChunkHeader {
         ChunkHeader {

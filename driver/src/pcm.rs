@@ -80,32 +80,32 @@ impl PcmRing {
         (audible, gain)
     }
 
-    pub fn snapshot(&self, cursor: i64) -> Snapshot {
+    pub fn snapshot(&self, cursor: i64) -> Option<Snapshot> {
         let sequence = self.sequence.load(Acquire);
+        if !sequence.is_multiple_of(2) {
+            return None;
+        }
         let generation = self.generation.load(Relaxed);
         let sample_rate = f64::from_bits(self.sample_rate_bits.load(Relaxed));
         let end = self.end_sample.load(Relaxed);
+        fence(Acquire);
+        if self.sequence.load(Relaxed) != sequence {
+            return None;
+        }
         let start = match u64::try_from(cursor) {
             Ok(sample) if sample <= end => sample.max(end.saturating_sub(MAX_CHUNK_FRAMES)),
             _ => end,
         };
-        Snapshot {
+        Some(Snapshot {
             sequence,
             generation,
             sample_rate,
             start,
             end,
-        }
+        })
     }
 
     pub fn copy(&self, snapshot: &Snapshot, bytes: &mut [u8]) -> bool {
-        if !snapshot.sequence.is_multiple_of(2) {
-            return false;
-        }
-        fence(Acquire);
-        if self.sequence.load(Relaxed) != snapshot.sequence {
-            return false;
-        }
         for (sample, frame) in
             (snapshot.start..snapshot.end).zip(bytes.as_chunks_mut::<FRAME_BYTES>().0)
         {
@@ -132,15 +132,11 @@ fn step_gain(current: f32, target: f32, step: f32) -> f32 {
 }
 
 impl Snapshot {
-    pub fn header(&self, retry_cursor: Option<i64>) -> ChunkHeader {
-        let (start_sample, frames) = match retry_cursor {
-            Some(cursor) => (u64::try_from(cursor).unwrap_or(self.end), 0),
-            None => (self.start, (self.end - self.start) as u32),
-        };
+    pub fn header(&self) -> ChunkHeader {
         ChunkHeader {
             generation: self.generation,
-            start_sample,
-            frames,
+            start_sample: self.start,
+            frames: (self.end - self.start) as u32,
             channels: CHANNELS,
             sample_rate: self.sample_rate,
         }
@@ -159,8 +155,10 @@ mod tests {
         assert!(audible);
         assert_eq!(end_gain, 1.0);
 
-        let snapshot = ring.snapshot(0);
-        let header = snapshot.header(None);
+        let Some(snapshot) = ring.snapshot(0) else {
+            panic!("expected stable snapshot")
+        };
+        let header = snapshot.header();
         assert_eq!(header.start_sample, 0);
         assert_eq!(header.frames, 600);
         assert_eq!(header.sample_rate, SAMPLE_RATE);
@@ -186,16 +184,40 @@ mod tests {
     }
 
     #[test]
+    fn snapshot_rejects_an_active_writer_and_copy_rejects_stale_metadata() {
+        let ring = PcmRing::new();
+        ring.sequence.store(1, Relaxed);
+        assert!(ring.snapshot(0).is_none());
+        ring.sequence.store(2, Release);
+        let Some(empty) = ring.snapshot(0) else {
+            panic!("expected stable snapshot")
+        };
+        ring.write(0, &[[0.25, 0.5]], 1.0, 1.0, SAMPLE_RATE);
+        assert!(!ring.copy(&empty, &mut []));
+        let Some(written) = ring.snapshot(0) else {
+            panic!("expected stable snapshot")
+        };
+        ring.reset(96_000.0);
+        assert!(!ring.copy(&written, &mut [0; FRAME_BYTES]));
+    }
+
+    #[test]
     fn reset_bumps_generation_and_updates_sample_rate() {
         let ring = PcmRing::new();
         ring.write(0, &[[0.5, 0.5]; 16], 1.0, 1.0, SAMPLE_RATE);
-        let first = ring.snapshot(0).header(None);
+        let Some(snapshot) = ring.snapshot(0) else {
+            panic!("expected stable snapshot")
+        };
+        let first = snapshot.header();
         assert_eq!(first.generation, 0);
         assert_eq!(first.frames, 16);
         assert_eq!(first.sample_rate, 48_000.0);
 
         ring.reset(96_000.0);
-        let after = ring.snapshot(16).header(None);
+        let Some(snapshot) = ring.snapshot(16) else {
+            panic!("expected stable snapshot")
+        };
+        let after = snapshot.header();
         assert_eq!(after.generation, 1);
         assert_eq!(after.start_sample, 0);
         assert_eq!(after.frames, 0);
