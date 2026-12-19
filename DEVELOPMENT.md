@@ -36,6 +36,7 @@ cargo run --release -- test --xpc --takeover 'Your headset'
 cargo clippy --all-targets -- -D warnings
 bash scripts/build-hal.sh clippy
 cargo test
+bash scripts/build-hal.sh test
 ```
 
 Enable trace logging for CLI subcommands via `RUST_LOG`:
