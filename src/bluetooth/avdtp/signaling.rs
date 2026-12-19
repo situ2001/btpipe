@@ -2,6 +2,7 @@ use super::{
     super::{classic_xpc, public::PublicChannel},
     wire::stream_packet_len,
 };
+use crate::stream_wake;
 use std::{
     io,
     os::fd::BorrowedFd,
@@ -110,7 +111,8 @@ impl StreamFrames {
             if remaining.is_zero() && !timeout.is_zero() {
                 return Ok(None);
             }
-            match read(&mut chunk, remaining) {
+            let slice = remaining.min(stream_wake::STOP_CHECK_INTERVAL);
+            match read(&mut chunk, slice) {
                 Ok(0) => {
                     return Err(io::Error::new(
                         io::ErrorKind::UnexpectedEof,
@@ -124,9 +126,14 @@ impl StreamFrames {
                         io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
                     ) =>
                 {
-                    return Ok(None);
+                    stream_wake::check_stop()?;
+                    if slice == remaining {
+                        return Ok(None);
+                    }
                 }
-                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => {
+                    stream_wake::check_stop()?
+                }
                 Err(error) => return Err(error),
             }
         }

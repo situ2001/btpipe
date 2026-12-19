@@ -1,3 +1,4 @@
+use super::Role;
 use super::session::{self, Dictionary, DictionaryRef, Session};
 use crate::{audio::has_device_uid_prefix, bluetooth::public::connect_paired_device, stream_wake};
 use std::{
@@ -49,7 +50,7 @@ struct Peer {
 pub(super) fn open(
     address: &CStr,
     psm: u16,
-    takeover: bool,
+    role: &Role,
     timeout: Duration,
 ) -> io::Result<(Session, OwnedFd, u16)> {
     let (events, receiver) = mpsc::channel();
@@ -76,6 +77,7 @@ pub(super) fn open(
     session.request(
         &message(Request::ControllerStates, None)?,
         deadline,
+        role,
         "query Classic Bluetooth controller",
         controller_is_powered,
     )?;
@@ -85,20 +87,21 @@ pub(super) fn open(
     let peer = session.request(
         &message(Request::PeerByAddress, Some(&lookup))?,
         deadline,
+        role,
         "look up paired Classic Bluetooth device",
         decode_peer,
     )?;
-    if takeover {
+    if matches!(role, Role::Signaling { takeover: true }) {
         release_system_audio(&session, address, &peer, deadline)?;
     }
 
-    stream_wake::check_stop()?;
+    role.check_stop()?;
     let mut channel = Dictionary::new()?;
     channel.set_uuid(PEER_ID, &peer.id);
     channel.set_integer(PSM, i64::from(psm));
     channel.set_dictionary(OPTIONS, &Dictionary::new()?);
     session.send(&message(Request::OpenL2cap, Some(&channel))?)?;
-    match session::receive(&receiver, deadline, "wait for Classic L2CAP channel")? {
+    match session::receive(&receiver, deadline, role, "wait for Classic L2CAP channel")? {
         Event::ChannelOpened(channel) => {
             let channel = channel?;
             Ok((session, channel.socket, channel.mtu))

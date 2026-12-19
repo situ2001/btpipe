@@ -82,7 +82,7 @@ impl VolumeSession {
 
         let scalar = io.scalar()?;
         self.last_hal_scalar = scalar;
-        let level = (scalar * f32::from(MAX_VOLUME)).round() as u8;
+        let level = (scalar.clamp(0.0, 1.0) * f32::from(MAX_VOLUME)).round() as u8;
         if level != peer_level {
             let (label, deadline) =
                 self.send(io, VolumeCommand::Set(level), Some(self.subscription))?;
@@ -214,6 +214,19 @@ mod tests {
 
     fn scalar(level: u8) -> f32 {
         f32::from(level) / f32::from(MAX_VOLUME)
+    }
+
+    #[test]
+    fn local_volume_stays_in_the_seven_bit_range() -> io::Result<()> {
+        for (scalar, level) in [(-0.25, 0), (1.25, MAX_VOLUME)] {
+            let mut io = Script::new();
+            let mut session = VolumeSession::start(&mut io)?;
+            session.handle_reply(&mut io, 0, VolumeReply::Interim(80))?;
+            io.scalar = scalar;
+            session.local_changed(&mut io)?;
+            assert_eq!(io.commands.last(), Some(&(1, VolumeCommand::Set(level))));
+        }
+        Ok(())
     }
 
     #[test]

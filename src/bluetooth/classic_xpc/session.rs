@@ -1,3 +1,4 @@
+use super::Role;
 use crate::stream_wake;
 use block2::{Block, RcBlock};
 use std::{
@@ -114,6 +115,7 @@ impl Session {
         &self,
         message: &Dictionary,
         deadline: Instant,
+        role: &Role,
         operation: &'static str,
         decode: impl Fn(DictionaryRef<'_>) -> io::Result<Value> + Send + Sync + 'static,
     ) -> io::Result<Value> {
@@ -130,7 +132,7 @@ impl Session {
         // SAFETY: The session and message are live, and XPC retains the block.
         // The block owns and shares only thread-safe Rust state.
         unsafe { xpc_session_send_message_with_reply_async(self.0.raw(), message.0.raw(), &reply) };
-        receive(&receiver, deadline, operation)?
+        receive(&receiver, deadline, role, operation)?
     }
 }
 
@@ -145,10 +147,11 @@ impl Drop for Session {
 pub(super) fn receive<Value>(
     receiver: &Receiver<Value>,
     deadline: Instant,
+    role: &Role,
     operation: &str,
 ) -> io::Result<Value> {
     loop {
-        stream_wake::check_stop()?;
+        role.check_stop()?;
         let remaining = deadline.saturating_duration_since(Instant::now());
         match receiver.recv_timeout(remaining.min(stream_wake::STOP_CHECK_INTERVAL)) {
             Ok(value) => return Ok(value),

@@ -7,9 +7,9 @@ use super::{
     signaling::{ClassicSignaling, PublicSocket, Signaling},
     stream::Media,
     wire::{
-        ABORT, BAD_STATE, CLOSE, DISCOVER, GET_CAPABILITIES, OPEN, SET_CONFIGURATION, START,
-        SUSPEND, Sink, configuration, discovered_sinks, ldac_capabilities, parse_delay_report,
-        peer_reply,
+        ABORT, BAD_STATE, CLOSE, Configuration, DISCOVER, GET_ALL_CAPABILITIES, GET_CAPABILITIES,
+        OPEN, SET_CONFIGURATION, START, SUSPEND, Sink, configuration, discovered_sinks,
+        parse_delay_report, peer_reply,
     },
 };
 use crate::{
@@ -75,8 +75,7 @@ pub(super) struct State {
 #[derive(Clone, Copy)]
 struct Endpoint {
     seid: u8,
-    rate: SampleRate,
-    channel_mode: ChannelMode,
+    config: Configuration,
     open: bool,
 }
 
@@ -116,12 +115,9 @@ impl Session {
         discovered_sinks(&discovery)?
             .map(|(seid, busy)| {
                 stream_wake::check_stop()?;
-                let caps = self.state.request(channel, GET_CAPABILITIES, &[seid])?;
-                Ok(Sink {
-                    seid,
-                    busy,
-                    ldac: ldac_capabilities(&caps)?,
-                })
+                let caps =
+                    sink_capabilities(|signal| self.state.request(channel, signal, &[seid]))?;
+                Sink::from_capabilities(seid, busy, &caps)
             })
             .collect()
     }
@@ -136,18 +132,21 @@ impl Session {
     ) -> io::Result<T> {
         let state = &mut self.state;
         let signaling = self.channel.signaling();
+        let config = Configuration {
+            rate,
+            channel_mode,
+            delay_reporting: sink.delay_reporting,
+        };
         configure_endpoint(
             state.release_pending,
             sink.seid,
-            rate,
-            channel_mode,
+            config,
             |signal, body, deadline| state.request_until(signaling, signal, body, deadline),
         )?;
         state.release_pending = None;
         state.endpoint = Some(Endpoint {
             seid: sink.seid,
-            rate,
-            channel_mode,
+            config,
             open: false,
         });
 
@@ -158,8 +157,7 @@ impl Session {
         }
         state.endpoint = Some(Endpoint {
             seid: sink.seid,
-            rate,
-            channel_mode,
+            config,
             open: true,
         });
 
@@ -178,6 +176,12 @@ impl Session {
         match media {
             Ok(mut media) => {
                 let result = stream(&mut media);
+                if result.as_ref().is_err_and(transport_failed) {
+                    state.endpoint = None;
+                    state.pending_reply = None;
+                    state.pending_delay_tenths_ms = None;
+                    return result;
+                }
                 // CLOSE starts transport release. Keep the media socket alive
                 // until the peer has replied to this request.
                 after_teardown(result, media.finish_endpoint())
@@ -189,8 +193,36 @@ impl Session {
     }
 }
 
+fn sink_capabilities(mut request: impl FnMut(u8) -> io::Result<Vec<u8>>) -> io::Result<Vec<u8>> {
+    match request(GET_ALL_CAPABILITIES) {
+        Err(error)
+            if error
+                .get_ref()
+                .is_some_and(|source| source.is::<Rejection>()) =>
+        {
+            request(GET_CAPABILITIES)
+        }
+        result => result,
+    }
+}
+
 fn channel_error(kind: &str, error: &io::Error) -> io::Error {
     io::Error::new(error.kind(), format!("open AVDTP {kind} channel: {error}"))
+}
+
+fn transport_failed(error: &io::Error) -> bool {
+    use io::ErrorKind;
+    matches!(
+        error.kind(),
+        ErrorKind::BrokenPipe
+            | ErrorKind::ConnectionAborted
+            | ErrorKind::ConnectionReset
+            | ErrorKind::NotConnected
+            | ErrorKind::UnexpectedEof
+            | ErrorKind::WriteZero
+            | ErrorKind::TimedOut
+            | ErrorKind::WouldBlock
+    )
 }
 
 fn after_teardown<T>(result: io::Result<T>, teardown: io::Result<()>) -> io::Result<T> {
@@ -229,10 +261,19 @@ impl State {
         let signal = if endpoint.open { CLOSE } else { ABORT };
         let result = self.request(channel, signal, &[endpoint.seid]);
         self.endpoint = None;
-        if signal == CLOSE && result.is_ok() {
-            self.release_pending = Some(endpoint.seid);
+        match result {
+            Ok(_) => {
+                if signal == CLOSE {
+                    self.release_pending = Some(endpoint.seid);
+                }
+                Ok(())
+            }
+            // Shutdown may interrupt the acknowledgment after the command went out.
+            Err(error) if error.kind() == io::ErrorKind::Interrupted && stream_wake::stopping() => {
+                Ok(())
+            }
+            Err(error) => Err(error),
         }
-        result.map(|_| ())
     }
 
     pub(super) fn has_pending_reply(&self) -> bool {
@@ -322,6 +363,7 @@ impl State {
                     payload: payload.to_vec(),
                 }));
             }
+            stream_wake::check_stop()?;
         }
         Err(io::Error::new(
             io::ErrorKind::TimedOut,
@@ -379,8 +421,7 @@ impl State {
             header,
             signal,
             body,
-            self.endpoint
-                .map(|endpoint| (endpoint.rate, endpoint.channel_mode)),
+            self.endpoint.map(|endpoint| endpoint.config),
         );
         tracing::debug!(label = header >> 4, signal, stopped, "AVDTP peer command");
         if stopped && signal != SUSPEND {
@@ -420,8 +461,7 @@ impl State {
 fn configure_endpoint(
     previous_seid: Option<u8>,
     seid: u8,
-    rate: SampleRate,
-    channel_mode: ChannelMode,
+    config: Configuration,
     mut request: impl FnMut(u8, &[u8], Option<Instant>) -> io::Result<Vec<u8>>,
 ) -> io::Result<()> {
     if let Some(previous) = previous_seid {
@@ -466,11 +506,14 @@ fn configure_endpoint(
         }
     }
     stream_wake::check_stop()?;
-    request(
-        SET_CONFIGURATION,
-        &configuration(seid, rate, channel_mode),
-        None,
-    )?;
+    if let Err(error) = request(SET_CONFIGURATION, &configuration(seid, config), None) {
+        // The sink may have accepted SET_CONFIGURATION before we stopped
+        // waiting for its reply. No local endpoint exists yet to tear down.
+        if error.kind() == io::ErrorKind::Interrupted {
+            let _ = request(ABORT, &[seid], None);
+        }
+        return Err(error);
+    }
     Ok(())
 }
 
@@ -484,14 +527,41 @@ mod tests {
     use crate::bluetooth::avdtp::wire::LOCAL_SEID;
 
     #[test]
+    fn falls_back_to_legacy_capabilities_only_on_rejection() -> io::Result<()> {
+        let mut signals = Vec::new();
+        let caps = sink_capabilities(|signal| {
+            signals.push(signal);
+            match signal {
+                GET_ALL_CAPABILITIES => Err(io::Error::other(Rejection {
+                    signal,
+                    payload: vec![],
+                })),
+                GET_CAPABILITIES => Ok(vec![1, 0]),
+                _ => panic!("unexpected signal"),
+            }
+        })?;
+        assert_eq!(signals, [GET_ALL_CAPABILITIES, GET_CAPABILITIES]);
+        assert_eq!(caps, [1, 0]);
+        let result = sink_capabilities(|signal| {
+            assert_eq!(signal, GET_ALL_CAPABILITIES);
+            Err(io::ErrorKind::TimedOut.into())
+        });
+        assert!(result.is_err_and(|error| error.kind() == io::ErrorKind::TimedOut));
+        Ok(())
+    }
+
+    #[test]
     fn reconfiguration_keeps_waiting_after_discover_bad_state() {
         let seid = 4;
         let mut requests = Vec::new();
         let result = configure_endpoint(
             Some(seid),
             seid,
-            SampleRate::Hz96000,
-            ChannelMode::Stereo,
+            Configuration {
+                rate: SampleRate::Hz96000,
+                channel_mode: ChannelMode::Stereo,
+                delay_reporting: false,
+            },
             |signal, body, deadline| {
                 requests.push(signal);
                 match requests.as_slice() {
@@ -504,7 +574,10 @@ mod tests {
                     }
                     [DISCOVER, DISCOVER] => Ok(vec![seid, 0x08]),
                     [DISCOVER, DISCOVER, SET_CONFIGURATION] => {
-                        assert_eq!(ldac_capabilities(&body[2..]).unwrap(), Some((0x04, 0x01)));
+                        assert_eq!(
+                            Sink::from_capabilities(body[0], false, &body[2..])?.ldac,
+                            Some((0x04, 0x01))
+                        );
                         Ok(Vec::new())
                     }
                     _ => panic!("unexpected requests: {requests:02x?}"),
@@ -521,8 +594,11 @@ mod tests {
         let error = configure_endpoint(
             Some(4),
             4,
-            SampleRate::Hz96000,
-            ChannelMode::Stereo,
+            Configuration {
+                rate: SampleRate::Hz96000,
+                channel_mode: ChannelMode::Stereo,
+                delay_reporting: false,
+            },
             |signal, _, _| {
                 requests += 1;
                 assert_eq!(signal, DISCOVER);
@@ -548,8 +624,11 @@ mod tests {
         let result = configure_endpoint(
             Some(old_seid),
             next_seid,
-            SampleRate::Hz96000,
-            ChannelMode::DualChannel,
+            Configuration {
+                rate: SampleRate::Hz96000,
+                channel_mode: ChannelMode::DualChannel,
+                delay_reporting: false,
+            },
             |signal, body, _| match signal {
                 DISCOVER => {
                     assert!(body.is_empty());
@@ -562,7 +641,10 @@ mod tests {
                 )),
                 SET_CONFIGURATION => {
                     assert_eq!(&body[..2], &[next_seid, LOCAL_SEID]);
-                    assert_eq!(ldac_capabilities(&body[2..]).unwrap(), Some((0x04, 0x02)));
+                    assert_eq!(
+                        Sink::from_capabilities(body[0], false, &body[2..])?.ldac,
+                        Some((0x04, 0x02))
+                    );
                     Ok(Vec::new())
                 }
                 _ => panic!("unexpected signal: {signal:#04x}"),
@@ -572,16 +654,46 @@ mod tests {
     }
 
     #[test]
+    fn interrupted_configuration_aborts_the_requested_endpoint() {
+        let mut requests = Vec::new();
+        let result = configure_endpoint(
+            None,
+            8,
+            Configuration {
+                rate: SampleRate::Hz48000,
+                channel_mode: ChannelMode::Stereo,
+                delay_reporting: false,
+            },
+            |signal, body, _| {
+                requests.push(signal);
+                if signal == SET_CONFIGURATION {
+                    return Err(io::ErrorKind::Interrupted.into());
+                }
+                assert_eq!(body, [8]);
+                Ok(Vec::new())
+            },
+        );
+        assert_eq!(requests, [SET_CONFIGURATION, ABORT]);
+        assert!(result.is_err_and(|error| error.kind() == io::ErrorKind::Interrupted));
+    }
+
+    #[test]
     fn first_configuration_does_not_wait_for_a_release() {
         configure_endpoint(
             None,
             4,
-            SampleRate::Hz44100,
-            ChannelMode::Stereo,
+            Configuration {
+                rate: SampleRate::Hz44100,
+                channel_mode: ChannelMode::Stereo,
+                delay_reporting: false,
+            },
             |signal, body, deadline| {
                 assert_eq!(signal, SET_CONFIGURATION);
                 assert!(deadline.is_none());
-                assert_eq!(ldac_capabilities(&body[2..]).unwrap(), Some((0x20, 0x01)));
+                assert_eq!(
+                    Sink::from_capabilities(body[0], false, &body[2..])?.ldac,
+                    Some((0x20, 0x01))
+                );
                 Ok(Vec::new())
             },
         )

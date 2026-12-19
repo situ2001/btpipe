@@ -263,6 +263,7 @@ impl PublicChannel {
             let status =
                 unsafe { channel.writeSync_length(packet.as_ptr().cast_mut().cast(), length) };
             check_status("write L2CAP packet", status)
+                .map_err(|error| io::Error::new(io::ErrorKind::BrokenPipe, error))
         })
     }
 
@@ -296,7 +297,13 @@ impl PublicChannel {
             if Instant::now() >= deadline {
                 return Ok(None);
             }
-            crate::run_loop::wait_until(deadline);
+            // Pump one slice even during shutdown so the peer can acknowledge CLOSE.
+            crate::run_loop::wait_until(
+                deadline.min(Instant::now() + crate::stream_wake::STOP_CHECK_INTERVAL),
+            );
+            if incoming.borrow().is_empty() {
+                crate::stream_wake::check_stop()?;
+            }
         }
     }
 }

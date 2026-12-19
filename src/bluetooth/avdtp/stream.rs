@@ -155,10 +155,18 @@ impl Driver<'_, '_> {
             return Ok(!matches!(ready, MediaReady::Stop));
         }
 
-        if let InputWait::Idle { poll_interval, .. } = wait {
+        if let InputWait::Idle {
+            poll_interval,
+            deadline,
+        } = wait
+        {
             // IOBluetooth delivers its callbacks through the main run loop.
             let started = enabled!(Level::TRACE).then(Instant::now);
-            let result = self.wait_until(Instant::now() + poll_interval);
+            let now = Instant::now();
+            let poll_interval = deadline.map_or(poll_interval, |at| {
+                poll_interval.min(at.saturating_duration_since(now))
+            });
+            let result = self.wait_until(now + poll_interval);
             if let Some(started) = started {
                 trace!(
                     requested_us = poll_interval.as_micros(),

@@ -1,8 +1,10 @@
+use super::{Role, poll_millis};
+use crate::stream_wake;
 use libc::{c_int, pollfd, socklen_t};
 use std::{
     io,
     os::fd::{AsRawFd, BorrowedFd},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 pub(super) fn suppress_sigpipe(fd: BorrowedFd<'_>) -> io::Result<()> {
@@ -110,16 +112,28 @@ pub(in crate::bluetooth) fn poll_live(
     Ok(ready)
 }
 
-pub(super) fn wait_writable(fd: BorrowedFd<'_>, timeout: Duration) -> io::Result<()> {
+pub(super) fn wait_writable(fd: BorrowedFd<'_>, timeout: Duration, role: &Role) -> io::Result<()> {
     let mut descriptor = pollfd {
         fd: fd.as_raw_fd(),
         events: libc::POLLOUT,
         revents: 0,
     };
-    let count = poll(
-        std::slice::from_mut(&mut descriptor),
-        timeout.as_millis() as c_int,
-    )?;
+    let deadline = Instant::now() + timeout;
+    let count = loop {
+        role.check_stop()?;
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        let millis = poll_millis(remaining.min(stream_wake::STOP_CHECK_INTERVAL));
+        match poll(std::slice::from_mut(&mut descriptor), millis) {
+            Ok(0) if Instant::now() < deadline => continue,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {
+                if Instant::now() >= deadline {
+                    break 0;
+                }
+            }
+            result => break result?,
+        }
+    };
+    role.check_stop()?;
     let code = if count == 0 {
         libc::ETIMEDOUT
     } else if descriptor.revents & libc::POLLNVAL != 0 {

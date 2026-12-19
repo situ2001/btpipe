@@ -3,6 +3,7 @@ mod session;
 mod socket;
 
 use super::REQUEST_TIMEOUT;
+use crate::stream_wake;
 use session::Session;
 #[cfg(test)]
 pub(super) use socket::read_ready;
@@ -14,14 +15,28 @@ use std::{
         fd::{AsFd, BorrowedFd},
         unix::net::UnixStream,
     },
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant},
 };
 
-#[derive(Clone, Copy)]
 pub(super) enum Role {
     Signaling { takeover: bool },
     Media,
-    Avrcp,
+    Avrcp(Arc<AtomicBool>),
+}
+
+impl Role {
+    fn check_stop(&self) -> io::Result<()> {
+        if let Self::Avrcp(stopping) = self
+            && stopping.load(Ordering::Acquire)
+        {
+            return Err(io::ErrorKind::Interrupted.into());
+        }
+        stream_wake::check_stop()
+    }
 }
 
 pub(super) struct Channel {
@@ -36,12 +51,8 @@ impl Channel {
         role: Role,
         timeout: Duration,
     ) -> io::Result<(Self, u16)> {
-        let (session, fd, mtu) = client::open(
-            address,
-            psm,
-            matches!(role, Role::Signaling { takeover: true }),
-            timeout,
-        )?;
+        role.check_stop()?;
+        let (session, fd, mtu) = client::open(address, psm, &role, timeout)?;
         socket::suppress_sigpipe(fd.as_fd())?;
         let channel = Self {
             _session: session,
@@ -55,6 +66,18 @@ impl Channel {
     }
 
     pub(super) fn send(&self, packet: &[u8]) -> io::Result<()> {
+        if matches!(self.socket.role, Role::Signaling { .. }) {
+            // Even after stop, give CLOSE or ABORT a chance to leave immediately.
+            let deadline = Instant::now() + REQUEST_TIMEOUT;
+            while !self.try_send_ready(packet)? {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    return Err(io::ErrorKind::TimedOut.into());
+                }
+                self.socket.wait_writable(remaining)?;
+            }
+            return Ok(());
+        }
         self.socket.send(packet)
     }
 
@@ -194,8 +217,12 @@ impl PacketSocket {
     }
 
     fn configure(&self, mtu: u16) -> io::Result<()> {
-        self.stream.set_write_timeout(Some(REQUEST_TIMEOUT))?;
-        if matches!(self.role, Role::Media | Role::Avrcp) {
+        if matches!(self.role, Role::Avrcp(_)) {
+            self.stream.set_nonblocking(true)?;
+        } else {
+            self.stream.set_write_timeout(Some(REQUEST_TIMEOUT))?;
+        }
+        if matches!(self.role, Role::Media | Role::Avrcp(_)) {
             socket::configure_queue(self.stream.as_fd(), mtu).map_err(|error| {
                 io::Error::new(
                     error.kind(),
@@ -207,7 +234,7 @@ impl PacketSocket {
     }
 
     fn wait_writable(&self, timeout: Duration) -> io::Result<()> {
-        socket::wait_writable(self.stream.as_fd(), timeout)
+        socket::wait_writable(self.stream.as_fd(), timeout, &self.role)
     }
 
     fn send(&self, packet: &[u8]) -> io::Result<()> {
@@ -223,7 +250,7 @@ impl PacketSocket {
             }
             ready?;
         }
-        if matches!(self.role, Role::Avrcp) {
+        if matches!(self.role, Role::Avrcp(_)) {
             self.wait_writable(REQUEST_TIMEOUT)?;
         }
         self.write_packet(packet)
@@ -352,6 +379,38 @@ mod tests {
             sink.read(&mut buf).unwrap_err().kind(),
             io::ErrorKind::WouldBlock
         );
+    }
+
+    #[test]
+    fn avrcp_stop_takes_priority_over_channel_open_and_writable_socket() -> io::Result<()> {
+        let stopping = Arc::new(AtomicBool::new(false));
+        let (stream, mut peer) = UnixStream::pair()?;
+        let writer = PacketSocket {
+            stream,
+            role: Role::Avrcp(Arc::clone(&stopping)),
+        };
+        writer.configure(895)?;
+        let (sender, receiver) = std::sync::mpsc::channel();
+        assert!(sender.send(()).is_ok());
+        stopping.store(true, Ordering::Release);
+        let opened = session::receive(
+            &receiver,
+            Instant::now() + REQUEST_TIMEOUT,
+            &writer.role,
+            "open",
+        );
+        assert!(opened.is_err_and(|error| error.kind() == io::ErrorKind::Interrupted));
+        assert!(
+            writer
+                .send(b"volume")
+                .is_err_and(|error| error.kind() == io::ErrorKind::Interrupted)
+        );
+        peer.set_nonblocking(true)?;
+        assert!(
+            peer.read(&mut [0])
+                .is_err_and(|error| error.kind() == io::ErrorKind::WouldBlock)
+        );
+        Ok(())
     }
 
     #[test]
