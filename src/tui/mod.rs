@@ -19,7 +19,7 @@ pub(crate) fn run() -> io::Result<()> {
         while !app.done() {
             app.tick();
             terminal.draw(|frame| view::render(frame, &mut app, &registry))?;
-            let poll_interval = if app.active.is_some() {
+            let poll_interval = if app.active.is_some() || app.turbo_active() {
                 Duration::from_millis(50)
             } else {
                 Duration::from_millis(100)

@@ -41,6 +41,7 @@ pub(super) struct App {
     probes: HashMap<String, Vec<Sink>>,
     hal_status: Option<HalStatus>,
     next_refresh: Instant,
+    started_at: Instant,
 }
 
 #[derive(Clone, Copy)]
@@ -314,7 +315,19 @@ impl App {
             probes: HashMap::new(),
             hal_status: None,
             next_refresh: Instant::now(),
+            started_at: Instant::now(),
         })
+    }
+
+    pub(super) fn animation_secs(&self) -> f32 {
+        self.started_at.elapsed().as_secs_f32()
+    }
+
+    pub(super) fn turbo_active(&self) -> bool {
+        self.settings_editor
+            .as_ref()
+            .map_or(self.settings.stream.bitrate, |editor| editor.draft.bitrate)
+            .is_turbo()
     }
 
     pub(super) fn tick(&mut self) {
