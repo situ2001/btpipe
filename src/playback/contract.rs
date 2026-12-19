@@ -55,6 +55,7 @@ pub(crate) enum Event {
         source_rate_hz: u32,
     },
     WaitingForAudio(Input),
+    Suspended,
     DelayReported {
         delay_tenths_ms: u16,
     },

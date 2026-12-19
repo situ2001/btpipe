@@ -116,7 +116,7 @@ fn stream(
                 }
                 let telemetry = options.telemetry.then(|| {
                     let started = *trend_started.get_or_insert_with(Instant::now);
-                    LiveTelemetry::new(input, started, config.sample_rate)
+                    LiveTelemetry::new(started, config.sample_rate)
                 });
                 report(Event::CaptureReady {
                     input,
@@ -144,6 +144,7 @@ fn stream(
                     delay,
                     wake,
                     &StreamInputs {
+                        input,
                         controls,
                         remote: remote.as_ref().map(|(_, receiver)| receiver),
                         rates: &rates,

@@ -181,12 +181,21 @@ pub(super) fn discovered_sinks(bytes: &[u8]) -> io::Result<impl Iterator<Item = 
         .map(|sep| (sep[0] & 0xfc, sep[0] & 2 != 0)))
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum PeerAction {
+    Unchanged,
+    Start,
+    Suspend,
+    Release,
+}
+
 pub(super) fn peer_reply(
     header: u8,
     signal: u8,
     body: &[u8],
     active: Option<Configuration>,
-) -> (Vec<u8>, bool) {
+    open: bool,
+) -> (Vec<u8>, PeerAction) {
     let mut response = vec![header & 0xf0 | 2, signal];
     let configured = active.is_some();
     match signal {
@@ -207,8 +216,16 @@ pub(super) fn peer_reply(
             response[0] |= 1;
             response.push(if body == [LOCAL_SEID] { 0x31 } else { 0x12 });
         }
-        // End the prototype session rather than restarting after a peer stop.
-        ABORT | CLOSE | SUSPEND if configured && body == [LOCAL_SEID] => return (response, true),
+        ABORT | CLOSE if configured && body == [LOCAL_SEID] => {
+            return (response, PeerAction::Release);
+        }
+        START if open && body == [LOCAL_SEID] => return (response, PeerAction::Start),
+        SUSPEND if open && body == [LOCAL_SEID] => return (response, PeerAction::Suspend),
+        START | SUSPEND => {
+            response[0] |= 1;
+            let seid = body.first().copied().unwrap_or_default();
+            response.extend([seid, if seid == LOCAL_SEID { BAD_STATE } else { 0x12 }]);
+        }
         DELAY_REPORT if configured && parse_delay_report(signal, body).is_some() => {}
         SET_CONFIGURATION => {
             response[0] |= 1;
@@ -216,7 +233,7 @@ pub(super) fn peer_reply(
         }
         _ => response[0] = header & 0xf0 | 1,
     }
-    (response, false)
+    (response, PeerAction::Unchanged)
 }
 
 pub(super) fn parse_delay_report(signal: u8, body: &[u8]) -> Option<u16> {
@@ -276,9 +293,9 @@ mod tests {
         command.extend(codec_config(FREQ_48000, STEREO));
         assert_eq!(stream_packet_len(&command[..3]).unwrap(), None);
         let length = stream_packet_len(&command).unwrap().unwrap();
-        let (reply, stopped) = peer_reply(command[0], command[1], &command[2..length], None);
+        let (reply, action) = peer_reply(command[0], command[1], &command[2..length], None, false);
         assert_eq!(reply, [0x73, SET_CONFIGURATION, 0, 0x31]);
-        assert!(!stopped);
+        assert_eq!(action, PeerAction::Unchanged);
     }
 
     #[test]
@@ -322,7 +339,7 @@ mod tests {
             let body = configuration(sink.seid, config);
             assert_eq!(&body[..2], &[8, LOCAL_SEID]);
             assert_eq!(&body[2..], caps);
-            let (reply, _) = peer_reply(0, GET_CONFIGURATION, &[LOCAL_SEID], Some(config));
+            let (reply, _) = peer_reply(0, GET_CONFIGURATION, &[LOCAL_SEID], Some(config), true);
             assert_eq!(&reply[2..], caps);
         }
         Ok(())
@@ -332,7 +349,7 @@ mod tests {
     fn accepts_and_decodes_delay_report_for_active_endpoint() {
         let body = [LOCAL_SEID | 0x03, 0x08, 0x98];
         assert_eq!(parse_delay_report(DELAY_REPORT, &body), Some(2200));
-        let (reply, stopped) = peer_reply(
+        let (reply, action) = peer_reply(
             0x40,
             DELAY_REPORT,
             &body,
@@ -341,9 +358,10 @@ mod tests {
                 channel_mode: ChannelMode::Stereo,
                 delay_reporting: true,
             }),
+            true,
         );
         assert_eq!(reply, [0x42, DELAY_REPORT]);
-        assert!(!stopped);
+        assert_eq!(action, PeerAction::Unchanged);
     }
 
     #[test]
@@ -353,9 +371,9 @@ mod tests {
             channel_mode: ChannelMode::DualChannel,
             delay_reporting: false,
         });
-        let (caps, _) = peer_reply(0, GET_CAPABILITIES, &[LOCAL_SEID], active);
-        let (all_caps, _) = peer_reply(0, GET_ALL_CAPABILITIES, &[LOCAL_SEID], active);
-        let (config, _) = peer_reply(0, GET_CONFIGURATION, &[LOCAL_SEID], active);
+        let (caps, _) = peer_reply(0, GET_CAPABILITIES, &[LOCAL_SEID], active, true);
+        let (all_caps, _) = peer_reply(0, GET_ALL_CAPABILITIES, &[LOCAL_SEID], active, true);
+        let (config, _) = peer_reply(0, GET_CONFIGURATION, &[LOCAL_SEID], active, true);
         assert_eq!(
             Sink::from_capabilities(4, false, &caps[2..])?.ldac,
             Some((0x3c, LOCAL_MODES))

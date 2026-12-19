@@ -19,7 +19,25 @@ use std::{
 };
 use tracing::{Level, enabled, info, trace};
 
+const WAIT_AFTER: Duration = Duration::from_secs(1);
+const SUSPEND_AFTER_WAIT: Duration = Duration::from_secs(4);
+
+enum Activity {
+    Sending(Instant),
+    Waiting { suspend_at: Option<Instant> },
+    Suspended,
+}
+
+impl Activity {
+    fn waiting(now: Instant) -> Self {
+        Self::Waiting {
+            suspend_at: Some(now + SUSPEND_AFTER_WAIT),
+        }
+    }
+}
+
 pub(super) struct Output<'a> {
+    activity: Activity,
     encoder: StreamEncoder,
     config: StreamConfig,
     sent_samples: u64,
@@ -31,22 +49,19 @@ pub(super) struct Output<'a> {
 }
 
 pub(super) struct LiveTelemetry {
-    input: Input,
-    last_packet_at: Option<Instant>,
     trends: StreamTrends,
 }
 
 impl LiveTelemetry {
-    pub(super) fn new(input: Input, started: Instant, rate: SampleRate) -> Self {
+    pub(super) fn new(started: Instant, rate: SampleRate) -> Self {
         Self {
-            input,
-            last_packet_at: None,
             trends: StreamTrends::new(started, rate),
         }
     }
 }
 
 pub(super) struct StreamInputs<'a> {
+    pub(super) input: Input,
     pub(super) controls: &'a Receiver<StreamConfig>,
     pub(super) remote: Option<&'a Receiver<VolumeState>>,
     pub(super) rates: &'a [SampleRate],
@@ -99,6 +114,7 @@ impl<'a> Output<'a> {
         live: Option<LiveTelemetry>,
     ) -> Self {
         Self {
+            activity: Activity::waiting(Instant::now()),
             encoder,
             config,
             sent_samples: 0,
@@ -146,6 +162,13 @@ impl<'a> Output<'a> {
                 return Ok(Some(next));
             }
 
+            if driver.is_suspended() {
+                self.mark_suspended();
+            } else if matches!(self.activity, Activity::Suspended) {
+                // The headset started the endpoint while capture was idle.
+                self.wait_for_audio(inputs.input, Instant::now());
+            }
+
             let block = capture.read_block()?;
             let has_block = block.is_some();
             if let Some(block) = block
@@ -164,7 +187,9 @@ impl<'a> Output<'a> {
             wait = if has_block {
                 InputWait::Ready
             } else {
-                let deadline = [capture.next_read_deadline(), self.input_idle_deadline()]
+                let idle =
+                    self.input_idle_deadline(inputs.input, Instant::now(), || driver.suspend())?;
+                let deadline = [capture.next_read_deadline(), idle]
                     .into_iter()
                     .flatten()
                     .min();
@@ -273,14 +298,20 @@ impl<'a> Output<'a> {
         driver: &mut Driver<'_, '_>,
         block: &mut PcmBlock,
     ) -> io::Result<Option<SubmittedPacket>> {
+        // START on the first PCM block, even if LDAC needs more to form a packet.
+        if driver.is_suspended() {
+            driver.resume()?;
+        }
+        if !matches!(self.activity, Activity::Sending(_)) {
+            self.activity = Activity::waiting(Instant::now());
+        }
         self.process_pcm(block);
         let Some(packet) = encode_packet(&mut self.encoder, self.sent_samples, block)? else {
             return Ok(None);
         };
         let samples = packet.samples;
         let payload_bytes = packet.payload_len();
-        let started = Instant::now();
-        let submission = driver.submit(packet.bytes);
+        let (started, submission) = driver.submit(packet.bytes);
         let completed = Instant::now();
         let (sent, serviced_signaling) = match submission {
             Submission::Blocking(sent) => {
@@ -345,14 +376,11 @@ impl<'a> Output<'a> {
             (self.report)(Event::BitrateChanged { target_kbps });
         }
         let previous = self.sent_duration();
-        let first = self.sent_samples == 0;
         self.sent_samples += u64::from(samples);
         let sent = self.sent_duration();
-        let was_waiting = self
-            .live
-            .as_mut()
-            .is_some_and(|live| live.last_packet_at.replace(completed).is_none());
-        if was_waiting || first || sent.as_secs() > previous.as_secs() {
+        let was_waiting = !matches!(self.activity, Activity::Sending(_));
+        self.activity = Activity::Sending(completed);
+        if was_waiting || sent.as_secs() > previous.as_secs() {
             (self.report)(Event::Progress { sent });
         }
         Ok(true)
@@ -366,21 +394,55 @@ impl<'a> Output<'a> {
         }
     }
 
-    fn input_idle_deadline(&mut self) -> Option<Instant> {
-        let live = self.live.as_mut()?;
-        // Short gaps between capture blocks are normal while audio is playing.
-        let deadline = live.last_packet_at? + Duration::from_secs(1);
-        if Instant::now() < deadline {
-            return Some(deadline);
+    fn wait_for_audio(&mut self, input: Input, now: Instant) {
+        self.activity = Activity::waiting(now);
+        self.silence_meter();
+        (self.report)(Event::WaitingForAudio(input));
+    }
+
+    fn mark_suspended(&mut self) {
+        if !matches!(self.activity, Activity::Suspended) {
+            self.activity = Activity::Suspended;
+            self.silence_meter();
+            (self.report)(Event::Suspended);
         }
-        live.last_packet_at = None;
-        let input = live.input;
+    }
+
+    fn silence_meter(&mut self) {
         if let Some(meter) = &mut self.meter {
             meter.reset();
         }
         self.flush_trends();
-        (self.report)(Event::WaitingForAudio(input));
-        None
+    }
+
+    fn input_idle_deadline(
+        &mut self,
+        input: Input,
+        now: Instant,
+        suspend: impl FnOnce() -> io::Result<bool>,
+    ) -> io::Result<Option<Instant>> {
+        if let Activity::Sending(last_packet) = self.activity {
+            let deadline = last_packet + WAIT_AFTER;
+            if now < deadline {
+                return Ok(Some(deadline));
+            }
+            self.wait_for_audio(input, now);
+        }
+        let Activity::Waiting {
+            suspend_at: Some(deadline),
+        } = self.activity
+        else {
+            return Ok(None);
+        };
+        if now < deadline {
+            return Ok(Some(deadline));
+        }
+        if suspend()? {
+            self.mark_suspended();
+        } else {
+            self.activity = Activity::Waiting { suspend_at: None };
+        }
+        Ok(None)
     }
 }
 
@@ -412,8 +474,44 @@ pub(super) fn time_for_samples(samples: u64, rate: SampleRate) -> Duration {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::audio::encoder::ldac::{Bitrate, BitrateMode};
-    use crate::playback::telemetry::FLOOR_DB;
+    use crate::{
+        audio::{
+            dsp::CrossfeedMode,
+            encoder::ldac::{BitDepth, Bitrate, BitrateMode},
+        },
+        playback::telemetry::FLOOR_DB,
+    };
+    use std::sync::mpsc;
+
+    fn output(report: &mut dyn FnMut(Event)) -> io::Result<Output<'_>> {
+        let config = StreamConfig::default();
+        let encoder = StreamEncoder::new(
+            895,
+            config.sample_rate,
+            config.channel_mode,
+            config.bit_depth,
+            config.bitrate,
+        )?;
+        Ok(Output::new(
+            config,
+            encoder,
+            report,
+            Duration::ZERO,
+            false,
+            None,
+        ))
+    }
+
+    fn sent_packet(now: Instant) -> SubmittedPacket {
+        SubmittedPacket {
+            sent: Ok(true),
+            serviced_signaling: false,
+            samples: 128,
+            payload_bytes: 330,
+            started: now,
+            completed: now,
+        }
+    }
 
     #[test]
     fn tone_reports_levels_and_spectrum_only_for_tui_without_stream_trends() -> io::Result<()> {
@@ -451,6 +549,109 @@ mod tests {
                 assert!(level.left_rms_db > FLOOR_DB && level.right_rms_db > FLOOR_DB);
                 assert!(level.spectrum_db.iter().any(|&db| f32::from(db) > FLOOR_DB));
             }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn idle_deadlines_suspend_once_and_first_packet_reports_progress_without_telemetry()
+    -> io::Result<()> {
+        let mut events = Vec::new();
+        let mut report = |event| events.push(event);
+        let mut output = output(&mut report)?;
+        let start = Instant::now();
+        output.record_sent(sent_packet(start))?;
+        let waiting = start + WAIT_AFTER;
+        let suspend_at = waiting + SUSPEND_AFTER_WAIT;
+        let mut calls = 0;
+        let mut idle = |now| {
+            output.input_idle_deadline(Input::Tap, now, || {
+                calls += 1;
+                Ok(true)
+            })
+        };
+        assert_eq!(idle(start)?, Some(waiting));
+        assert_eq!(idle(waiting)?, Some(suspend_at));
+        assert_eq!(
+            idle(suspend_at - Duration::from_millis(1))?,
+            Some(suspend_at)
+        );
+        assert_eq!(idle(suspend_at)?, None);
+        assert_eq!(idle(suspend_at + WAIT_AFTER)?, None);
+        assert_eq!(calls, 1);
+        output.record_sent(sent_packet(suspend_at + WAIT_AFTER))?;
+        assert!(matches!(
+            events.as_slice(),
+            [
+                Event::Progress { .. },
+                Event::WaitingForAudio(Input::Tap),
+                Event::Suspended,
+                Event::Progress { .. }
+            ]
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn initial_idle_wait_stops_scheduling_after_rejection() -> io::Result<()> {
+        let mut report = |_| {};
+        let mut output = output(&mut report)?;
+        let now = Instant::now();
+        let Some(deadline) =
+            output.input_idle_deadline(Input::Hal, now, || panic!("early SUSPEND"))?
+        else {
+            panic!("initial capture must have an idle deadline");
+        };
+        assert!(deadline <= now + SUSPEND_AFTER_WAIT);
+        assert_eq!(
+            output.input_idle_deadline(Input::Hal, deadline, || Ok(false))?,
+            None
+        );
+        assert_eq!(
+            output.input_idle_deadline(Input::Hal, deadline + WAIT_AFTER, || panic!(
+                "repeated SUSPEND"
+            ))?,
+            None
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn suspended_settings_only_rebuild_for_rate_or_channel_changes() -> io::Result<()> {
+        let mut report = |_| {};
+        let mut output = output(&mut report)?;
+        output.mark_suspended();
+        let (sender, controls) = mpsc::channel();
+        let inputs = StreamInputs {
+            input: Input::Hal,
+            controls: &controls,
+            remote: None,
+            rates: &SampleRate::OPTIONS,
+            modes: &ChannelMode::OPTIONS,
+            follow_rate: false,
+        };
+        let local = StreamConfig {
+            bit_depth: BitDepth::S16,
+            bitrate: BitrateMode::Fixed(Bitrate::SQ),
+            crossfeed: CrossfeedMode::Bs2b,
+            ..output.config
+        };
+        assert!(sender.send(local).is_ok());
+        assert_eq!(output.apply_controls(&inputs), None);
+        assert_eq!(output.config, local);
+        assert!(matches!(output.activity, Activity::Suspended));
+        for next in [
+            StreamConfig {
+                sample_rate: SampleRate::Hz96000,
+                ..local
+            },
+            StreamConfig {
+                channel_mode: ChannelMode::DualChannel,
+                ..local
+            },
+        ] {
+            assert!(sender.send(next).is_ok());
+            assert_eq!(output.apply_controls(&inputs), Some(next));
         }
         Ok(())
     }

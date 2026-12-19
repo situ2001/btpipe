@@ -113,7 +113,10 @@ pub(crate) fn run() -> ExitCode {
             let result = if cli.tui_events {
                 protocol::report(|report| execute(command, true, report))
             } else {
-                execute(command, false, &mut print_event)
+                let mut waiting = false;
+                execute(command, false, &mut |event| {
+                    print_event(event, &mut waiting)
+                })
             };
             logs.finish();
             result
@@ -261,7 +264,7 @@ impl BitrateArg {
     }
 }
 
-fn print_event(event: Event) {
+fn print_event(event: Event, waiting: &mut bool) {
     use playback::Event as Playback;
 
     match event {
@@ -297,6 +300,18 @@ fn print_event(event: Event) {
                 "Select btpipe Output in Sound settings or your player. Press Ctrl-C to stop."
             ),
         },
+        Event::Playback(Playback::WaitingForAudio(_)) => {
+            *waiting = true;
+            println!("Waiting for audio.");
+        }
+        Event::Playback(Playback::Suspended) => {
+            *waiting = true;
+            println!("Suspended. Audio will resume automatically.");
+        }
+        Event::Playback(Playback::Progress { .. }) if *waiting => {
+            *waiting = false;
+            println!("Streaming system audio.");
+        }
         Event::Playback(Playback::Closed { sent }) => println!(
             "LDAC stream closed after sending {:.2} seconds of audio",
             sent.as_secs_f64()

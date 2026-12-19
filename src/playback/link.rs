@@ -102,7 +102,7 @@ impl PlaybackLink {
                     config.bitrate,
                 )?;
                 let target_kbps = encoder.target_kbps();
-                media.start()?;
+                media.resume()?;
                 debug!(
                     seid = sink.number(),
                     media_mtu = media.mtu(),

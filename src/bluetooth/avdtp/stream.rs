@@ -91,8 +91,12 @@ impl<'a> Media<'a> {
         self.mtu
     }
 
-    pub(crate) fn start(&mut self) -> io::Result<()> {
-        self.state.start(self.channels.signaling())
+    pub(crate) fn resume(&mut self) -> io::Result<()> {
+        self.state.resume(self.channels.signaling())
+    }
+
+    fn suspend(&mut self) -> io::Result<()> {
+        self.state.suspend(self.channels.signaling())
     }
 
     pub(super) fn finish<T>(&mut self, result: io::Result<T>) -> io::Result<T> {
@@ -122,6 +126,20 @@ pub(crate) struct Driver<'media, 'session> {
 }
 
 impl Driver<'_, '_> {
+    pub(crate) fn is_suspended(&self) -> bool {
+        self.media.state.is_suspended()
+    }
+
+    /// Return whether the endpoint is suspended. A rejection leaves it streaming.
+    pub(crate) fn suspend(&mut self) -> io::Result<bool> {
+        self.media.suspend()?;
+        Ok(self.is_suspended())
+    }
+
+    pub(crate) fn resume(&mut self) -> io::Result<()> {
+        self.media.resume()
+    }
+
     pub(crate) fn wait_until(&mut self, deadline: Instant) -> io::Result<()> {
         self.media
             .state
@@ -183,22 +201,31 @@ impl Driver<'_, '_> {
 
     /// Keep the encoder's packet borrowed while Classic XPC waits for an empty
     /// media queue and services signaling and stop requests.
-    pub(crate) fn submit(&mut self, packet: &[u8]) -> Submission {
-        match (&mut self.media.channels, self.wake) {
+    pub(crate) fn submit(&mut self, packet: &[u8]) -> (Instant, Submission) {
+        let mut started = Instant::now();
+        let submission = match (&mut self.media.channels, self.wake) {
             (Channels::Public { media, .. }, _) => Submission::Blocking(media.send(packet)),
             (Channels::ClassicXpc { media, .. }, None) => Submission::Blocking(
                 packet_length(packet, self.media.mtu).and_then(|_| media.send(packet)),
             ),
             (Channels::ClassicXpc { signal, media }, Some(wake)) => {
                 let submission = media.send_live(packet, |wait| {
-                    turn(self.media.state, signal, wake, Wait::Media(wait))
+                    let ready = turn(self.media.state, signal, wake, Wait::Media(wait))?;
+                    // A peer SUSPEND can arrive together with media writability.
+                    // Keep this packet and exclude START latency from ABR.
+                    if self.media.state.is_suspended() {
+                        self.media.state.resume(*signal)?;
+                        started = Instant::now();
+                    }
+                    Ok(ready)
                 });
                 Submission::Live {
                     sent: submission.sent,
                     gate_missed: submission.gate_missed,
                 }
             }
-        }
+        };
+        (started, submission)
     }
 }
 

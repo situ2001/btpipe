@@ -105,7 +105,10 @@ pub(super) fn render(frame: &mut Frame, area: Rect, app: &App) {
             ));
         }
         let mut runtime = Vec::new();
-        if matches!(active.phase, Phase::WaitingForAudio(Input::Hal))
+        if matches!(
+            active.phase,
+            Phase::WaitingForAudio(Input::Hal) | Phase::Suspended
+        ) && matches!(active.options.input, Input::Hal)
             && !active.options.auto_output
         {
             runtime.push(
@@ -175,6 +178,7 @@ fn status_badge(active: Option<&Active>) -> Span<'static> {
         (_, Phase::Configured) => ("● Opening audio", ACCENT),
         (_, Phase::StartingTap) => ("● Starting Process Tap", Color::Yellow),
         (_, Phase::WaitingForAudio(_)) => ("● Waiting for audio", Color::Yellow),
+        (_, Phase::Suspended) => ("● Suspended", Color::Yellow),
         (Operation::Test, Phase::Sending) => ("● Test tone", Color::Green),
         (_, Phase::Sending) => ("● Streaming", Color::Green),
         (_, Phase::Closed) => ("○ Stream closed", Color::Gray),

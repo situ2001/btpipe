@@ -8,7 +8,7 @@ use super::{
     stream::Media,
     wire::{
         ABORT, BAD_STATE, CLOSE, Configuration, DISCOVER, GET_ALL_CAPABILITIES, GET_CAPABILITIES,
-        OPEN, SET_CONFIGURATION, START, SUSPEND, Sink, configuration, discovered_sinks,
+        OPEN, PeerAction, SET_CONFIGURATION, START, SUSPEND, Sink, configuration, discovered_sinks,
         parse_delay_report, peer_reply,
     },
 };
@@ -77,6 +77,8 @@ struct Endpoint {
     seid: u8,
     config: Configuration,
     open: bool,
+    streaming: bool,
+    suspend_rejected: bool,
 }
 
 impl Session {
@@ -148,6 +150,8 @@ impl Session {
             seid: sink.seid,
             config,
             open: false,
+            streaming: false,
+            suspend_rejected: false,
         });
 
         if let Err(error) = state.open(signaling) {
@@ -178,15 +182,15 @@ impl Session {
     }
 }
 
+fn is_rejection(error: &io::Error) -> bool {
+    error
+        .get_ref()
+        .is_some_and(|source| source.is::<Rejection>())
+}
+
 fn sink_capabilities(mut request: impl FnMut(u8) -> io::Result<Vec<u8>>) -> io::Result<Vec<u8>> {
     match request(GET_ALL_CAPABILITIES) {
-        Err(error)
-            if error
-                .get_ref()
-                .is_some_and(|source| source.is::<Rejection>()) =>
-        {
-            request(GET_CAPABILITIES)
-        }
+        Err(error) if is_rejection(&error) => request(GET_CAPABILITIES),
         result => result,
     }
 }
@@ -265,15 +269,45 @@ impl State {
         self.pending_delay_tenths_ms.take()
     }
 
-    pub(super) fn start(&mut self, channel: &mut dyn Signaling) -> io::Result<()> {
-        let Some(Endpoint {
-            seid, open: true, ..
-        }) = self.endpoint
-        else {
-            panic!("AVDTP START requires an open endpoint");
+    fn open_endpoint(&mut self) -> &mut Endpoint {
+        let Some(endpoint) = self.endpoint.as_mut().filter(|endpoint| endpoint.open) else {
+            panic!("AVDTP START and SUSPEND require an open endpoint");
         };
+        endpoint
+    }
+
+    pub(super) fn is_suspended(&self) -> bool {
+        self.endpoint
+            .is_some_and(|endpoint| endpoint.open && !endpoint.streaming)
+    }
+
+    pub(super) fn resume(&mut self, channel: &mut dyn Signaling) -> io::Result<()> {
+        let endpoint = self.open_endpoint();
+        if endpoint.streaming {
+            return Ok(());
+        }
+        let seid = endpoint.seid;
         stream_wake::check_stop()?;
         self.request(channel, START, &[seid])?;
+        self.open_endpoint().streaming = true;
+        Ok(())
+    }
+
+    pub(super) fn suspend(&mut self, channel: &mut dyn Signaling) -> io::Result<()> {
+        let endpoint = self.open_endpoint();
+        if !endpoint.streaming || endpoint.suspend_rejected {
+            return Ok(());
+        }
+        let seid = endpoint.seid;
+        stream_wake::check_stop()?;
+        match self.request(channel, SUSPEND, &[seid]) {
+            Ok(_) => self.open_endpoint().streaming = false,
+            Err(error) if is_rejection(&error) => {
+                tracing::warn!(%error, "Disabling idle SUSPEND for this stream");
+                self.open_endpoint().suspend_rejected = true;
+            }
+            Err(error) => return Err(error),
+        }
         Ok(())
     }
 
@@ -444,19 +478,23 @@ impl State {
             self.pending_delay_tenths_ms = Some(tenths);
             tracing::debug!(delay_tenths_ms = tenths, "AVDTP delay report");
         }
-        let (response, stopped) = peer_reply(
+        let (response, action) = peer_reply(
             header,
             signal,
             body,
             self.endpoint.map(|endpoint| endpoint.config),
+            self.endpoint.is_some_and(|endpoint| endpoint.open),
         );
-        tracing::debug!(label = header >> 4, signal, stopped, "AVDTP peer command");
-        if stopped && signal != SUSPEND {
-            self.endpoint = None;
+        tracing::debug!(label = header >> 4, signal, ?action, "AVDTP peer command");
+        match action {
+            PeerAction::Start => self.open_endpoint().streaming = true,
+            PeerAction::Suspend => self.open_endpoint().streaming = false,
+            PeerAction::Release => self.endpoint = None,
+            PeerAction::Unchanged => {}
         }
         self.pending_reply = Some(response);
         let written = self.flush_reply(send)?;
-        if stopped {
+        if action == PeerAction::Release {
             return Err(io::Error::other(format!(
                 "headset stopped the stream ({signal:#04x})"
             )));
@@ -554,6 +592,8 @@ mod tests {
     use crate::bluetooth::avdtp::wire::LOCAL_SEID;
     use std::{cell::RefCell, collections::VecDeque, io::ErrorKind};
 
+    const REMOTE_SEID: u8 = 8;
+
     #[derive(Default)]
     struct Peer {
         sent: RefCell<Vec<Vec<u8>>>,
@@ -580,13 +620,36 @@ mod tests {
         State {
             label: 0,
             endpoint: Some(Endpoint {
-                seid: 8,
+                seid: REMOTE_SEID,
                 config: Configuration {
                     rate: SampleRate::Hz48000,
                     channel_mode: ChannelMode::Stereo,
                     delay_reporting,
                 },
                 open,
+                streaming: false,
+                suspend_rejected: false,
+            }),
+            release_pending: None,
+            pending_delay_tenths_ms: None,
+            pending_reply: None,
+            packet: vec![0; 64],
+        }
+    }
+
+    fn streaming() -> State {
+        State {
+            label: 0,
+            endpoint: Some(Endpoint {
+                seid: REMOTE_SEID,
+                config: Configuration {
+                    rate: SampleRate::Hz48000,
+                    channel_mode: ChannelMode::Stereo,
+                    delay_reporting: false,
+                },
+                open: true,
+                streaming: true,
+                suspend_rejected: false,
             }),
             release_pending: None,
             pending_delay_tenths_ms: None,
@@ -621,7 +684,7 @@ mod tests {
             let mut peer = Peer::default();
             peer.incoming.push_back(Err(kind.into()));
             peer.incoming.push_back(Ok(vec![0x12, CLOSE]));
-            let started = state.start(&mut peer);
+            let started = state.resume(&mut peer);
             assert_eq!(state.finish(&mut peer, started).unwrap_err().kind(), kind);
             let mut expected = vec![vec![0, START, 8]];
             if cleanup {
@@ -657,6 +720,71 @@ mod tests {
         state.open(&mut peer)?;
         assert_eq!(peer.sent.into_inner(), [vec![0x42, 0x0d], vec![0, OPEN, 8]]);
         assert_eq!(state.take_delay_report(), Some(300));
+        Ok(())
+    }
+
+    #[test]
+    fn suspend_and_resume_reuse_the_open_endpoint() -> io::Result<()> {
+        let mut state = streaming();
+        let mut peer = Peer::default();
+        peer.incoming
+            .extend([Ok(vec![0x02, SUSPEND]), Ok(vec![0x12, START])]);
+        state.suspend(&mut peer)?;
+        assert!(state.is_suspended());
+        state.suspend(&mut peer)?;
+        state.resume(&mut peer)?;
+        assert!(!state.is_suspended());
+        state.resume(&mut peer)?;
+        assert_eq!(
+            peer.sent.into_inner(),
+            [[0, 0x09, REMOTE_SEID], [0x10, 0x07, REMOTE_SEID]]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn peer_suspend_and_start_are_acknowledged_without_stopping() -> io::Result<()> {
+        let mut state = streaming();
+        let mut peer = Peer::default();
+        peer.incoming.push_back(Ok(vec![0x40, SUSPEND, LOCAL_SEID]));
+        state.wait_until(&mut peer, Instant::now() + REQUEST_TIMEOUT)?;
+        assert!(state.is_suspended());
+        peer.incoming.push_back(Ok(vec![0x50, START, LOCAL_SEID]));
+        state.wait_until(&mut peer, Instant::now() + REQUEST_TIMEOUT)?;
+        assert!(!state.is_suspended());
+        state.resume(&mut peer)?;
+        assert_eq!(peer.sent.into_inner(), [[0x42, SUSPEND], [0x52, START]]);
+        Ok(())
+    }
+
+    #[test]
+    fn suspended_endpoint_closes_without_restart() -> io::Result<()> {
+        let mut state = streaming();
+        let mut peer = Peer::default();
+        peer.incoming
+            .extend([Ok(vec![0x02, SUSPEND]), Ok(vec![0x12, CLOSE])]);
+        state.suspend(&mut peer)?;
+        state.finish_endpoint(&mut peer)?;
+        assert!(state.endpoint.is_none());
+        assert_eq!(state.release_pending, Some(REMOTE_SEID));
+        assert_eq!(
+            peer.sent.into_inner(),
+            [[0, SUSPEND, REMOTE_SEID], [0x10, CLOSE, REMOTE_SEID]]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn suspend_rejection_keeps_streaming_and_disables_further_requests() -> io::Result<()> {
+        let mut state = streaming();
+        let mut peer = Peer::default();
+        peer.incoming
+            .push_back(Ok(vec![0x03, SUSPEND, REMOTE_SEID, BAD_STATE]));
+        state.suspend(&mut peer)?;
+        assert!(!state.is_suspended());
+        state.resume(&mut peer)?;
+        state.suspend(&mut peer)?;
+        assert_eq!(peer.sent.into_inner(), [[0, SUSPEND, REMOTE_SEID]]);
         Ok(())
     }
 

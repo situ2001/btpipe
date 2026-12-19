@@ -215,6 +215,7 @@ pub(super) enum Phase {
     Configured,
     StartingTap,
     WaitingForAudio(Input),
+    Suspended,
     Sending,
     Closed,
     Stopping,
@@ -684,7 +685,10 @@ impl App {
             Some(active) => {
                 active.operation == Operation::Stream
                     && !active.applying_settings
-                    && matches!(active.phase, Phase::Sending | Phase::WaitingForAudio(_))
+                    && matches!(
+                        active.phase,
+                        Phase::Sending | Phase::WaitingForAudio(_) | Phase::Suspended
+                    )
                     && supported
             }
             None => self.devices.selected().is_some() && supported,
@@ -1195,6 +1199,10 @@ impl Active {
             Playback::WaitingForAudio(input) => {
                 self.meter.silence(Instant::now());
                 Phase::WaitingForAudio(input)
+            }
+            Playback::Suspended => {
+                self.meter.silence(Instant::now());
+                Phase::Suspended
             }
             Playback::DelayReported { delay_tenths_ms } => {
                 self.delay_tenths_ms = Some(delay_tenths_ms);
