@@ -20,17 +20,11 @@ pub(super) fn rows(
     inner_width: u16,
 ) -> [Line<'static>; Slider::OPTIONS.len()] {
     let value_width = usize::from(inner_width).saturating_sub(PREFIX_WIDTH);
-    let hq_kbps = Bitrate::HQ.kbps_at(editor.draft.sample_rate);
     Slider::OPTIONS.map(|slider| {
         let focused = editing && slider == editor.focus;
         let at_hq = slider == Slider::Bitrate
-            && match live_auto_kbps {
-                Some(kbps) => kbps == hq_kbps,
-                None => {
-                    editor.draft.bitrate.is_turbo()
-                        || editor.draft.bitrate == BitrateMode::Fixed(Bitrate::HQ)
-                }
-            };
+            && (editor.draft.bitrate.is_turbo()
+                || editor.draft.bitrate == BitrateMode::Fixed(Bitrate::HQ));
         let label_color = if focused {
             if at_hq { HQ_PURPLE_LIGHT } else { ACCENT }
         } else {
@@ -200,7 +194,7 @@ mod tests {
         assert_eq!(hq.spans[2].style.bg, Some(HQ_PURPLE));
 
         let stepped_down = bitrate_row(BitrateMode::Auto, Some(660));
-        assert_eq!(stepped_down.spans[2].style.bg, None);
+        assert_eq!(stepped_down.spans[2].style.bg, Some(HQ_PURPLE));
 
         let sq = bitrate_row(BitrateMode::AutoMax(Bitrate::SQ), None);
         assert_eq!(sq.spans[2].content, "Auto ≤ 660");
