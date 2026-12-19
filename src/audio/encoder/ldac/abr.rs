@@ -14,6 +14,42 @@ const RECOVERY_TIME: Duration = Duration::from_secs(2);
 const STEP_TIME: Duration = Duration::from_secs(1);
 const MAX_BACKOFF: Duration = Duration::from_secs(16);
 
+/// Adapts LDAC bitrate between MQ and the selected ceiling using local send
+/// backpressure. The audio duration of each packet (`period`) sets the time
+/// budget for submitting it. Both lag and load use this budget.
+///
+/// # Drop on accumulated lag
+///
+/// Each successful send adds its elapsed time to a leaky bucket and drains
+/// one packet's worth of audio time.
+///
+/// ```text
+///          submit                         period = 5 ms per packet
+///             |                           packet       1   2   3   4   5
+///             v                           submit (ms) 20   1   1   1   1
+///       |           |                     lag    (ms) 15  11   7   3   0
+///       | - - - - - | --> drop at MAX_LAG
+///       |~~~~~~~~~~~|
+///       |    lag    |     lag = max(0, lag + submit - period)
+///       +-----+-----+
+///             v
+///          period
+/// ```
+///
+/// Fast sends drain earlier stalls but cannot bank time against future ones.
+/// Check [`MAX_LAG`] after every packet, even mid-window. Drop one preset,
+/// or two for [`SEVERE_LAG`] or another drop within [`REPEATED_DROP`].
+///
+/// # Raise only with sustained headroom
+///
+/// Over [`LOAD_WINDOW`] of audio, `load = sum(submit) / sum(period)`. This
+/// measures how much of the playback budget submission consumed. A single
+/// stall can trigger a drop even when average load is below 100%.
+/// Lag carries across windows until a drop or gap resets it.
+///
+/// Windows at or below [`RECOVERY_LOAD`] add their audio duration to
+/// `healthy`. Busier windows subtract it.
+/// [`Recovery`] uses this balance to probe one higher preset at a time.
 pub(super) struct Abr {
     ceiling: Bitrate,
     last_completed: Option<Instant>,
@@ -25,6 +61,22 @@ pub(super) struct Abr {
     backoff: [Duration; Bitrate::PRESETS.len()],
 }
 
+/// An upgrade starts a probe. Only [`STEP_TIME`] of healthy audio validates
+/// the new preset, so a slow overload can still fail a long-running probe.
+///
+/// ```text
+/// Waiting / Dropped / Stable
+///           | enough healthy audio to step up
+///           v
+///        Probing
+///           +-- lag >= MAX_LAG -------> Dropped  (double retry delay)
+///           +-- healthy >= STEP_TIME -> Stable   (clear retry delay)
+/// ```
+///
+/// The first step after a gap or drop needs [`RECOVERY_TIME`]. Later steps
+/// reuse the healthy time that validated the probe. Each step also respects
+/// the target preset's retry delay, capped at [`MAX_BACKOFF`]. A failed
+/// 990 kbps probe therefore leaves recovery from 768 to 882 kbps unaffected.
 enum Recovery {
     Waiting,
     Dropped(Instant),
@@ -60,6 +112,17 @@ impl Abr {
         self.recovery = Recovery::Waiting;
     }
 
+    /// Account for a successfully submitted packet and return any new target.
+    ///
+    /// ```text
+    /// encode PCM --> wait for writable socket --> write --> ... --> playback
+    ///                |<------------ submit ----------->|
+    ///             started                          completed
+    /// ```
+    ///
+    /// The timestamps include local waiting and scheduling delays. The socket
+    /// accepts the packet before the headset plays it, so lag cannot tell us
+    /// how much audio remains buffered at the headset.
     pub(super) fn observe_send(
         &mut self,
         encoder: &mut Encoder,
@@ -79,7 +142,6 @@ impl Abr {
         let rate = encoder.sample_rate();
         let period = Duration::from_secs_f64(f64::from(packet_samples) / f64::from(rate.hz()));
         let submit = completed - started;
-        // Fast submits repay a burst, but cannot bank credit against a future stall.
         self.lag = (self.lag + submit).saturating_sub(period);
         self.window.submit += submit;
         self.window.audio += period;
