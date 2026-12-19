@@ -18,7 +18,7 @@ pub(in crate::tui) struct Active {
     pub(in crate::tui) operation: Operation,
     pub(in crate::tui) device: Device,
     pub(in crate::tui) options: Options,
-    pub(in crate::tui) phase: Phase,
+    phase: Phase,
     pub(in crate::tui) target_kbps: Option<u32>,
     pub(in crate::tui) endpoint: Option<u8>,
     pub(in crate::tui) media_mtu: Option<u16>,
@@ -31,8 +31,7 @@ pub(in crate::tui) struct Active {
     pub(super) rates: Vec<SampleRate>,
     pub(super) channel_modes: Vec<ChannelMode>,
     worker: Worker,
-    stop_handler_ready: bool,
-    failed: bool,
+    error_reported: bool,
 }
 
 pub(in crate::tui) enum Phase {
@@ -113,8 +112,7 @@ impl App {
             rates: Vec::new(),
             channel_modes: Vec::new(),
             worker,
-            stop_handler_ready: false,
-            failed: false,
+            error_reported: false,
         });
         Ok(())
     }
@@ -131,7 +129,7 @@ impl App {
 
     pub(super) fn stop_active(&mut self) {
         if let Some(active) = &mut self.active
-            && let Err(error) = active.stop()
+            && let Err(error) = active.worker.stop()
         {
             self.last_error = Some(error.to_string());
         }
@@ -167,9 +165,7 @@ impl App {
                         self.trends
                             .ensure_started(Instant::now(), &active.device.normalized_address());
                     }
-                    if let Err(error) = active.report(event) {
-                        self.last_error = Some(error.to_string());
-                    }
+                    active.report(event);
                     if active.operation == Operation::Stream {
                         let applied = active.options.stream;
                         let address = active.device.normalized_address();
@@ -186,12 +182,11 @@ impl App {
                 }
                 Ok(Some(Update::Event(Event::Error(error)))) => {
                     self.last_error = Some(error);
-                    active.failed = true;
+                    active.error_reported = true;
                 }
-                Ok(Some(Update::Finished(status))) => {
-                    if !status.success()
-                        && !active.failed
-                        && !matches!(active.phase, Phase::Stopping)
+                Ok(Some(Update::Finished { failure })) => {
+                    if let Some(status) = failure
+                        && !active.error_reported
                     {
                         self.last_error = Some(format!("Playback process exited with {status}"));
                     }
@@ -204,7 +199,7 @@ impl App {
                 Ok(None) => return,
                 Err(error) => {
                     self.last_error = Some(error.to_string());
-                    active.failed = true;
+                    active.error_reported = true;
                     return;
                 }
             }
@@ -213,15 +208,12 @@ impl App {
 }
 
 impl Active {
-    fn stop(&mut self) -> io::Result<()> {
-        if !matches!(self.phase, Phase::Stopping) {
-            // Stream workers install their signal handler before Connecting.
-            if self.operation != Operation::Stream || self.stop_handler_ready {
-                self.worker.stop()?;
-            }
-            self.phase = Phase::Stopping;
+    pub(in crate::tui) fn phase(&self) -> &Phase {
+        if self.worker.stopping() {
+            &Phase::Stopping
+        } else {
+            &self.phase
         }
-        Ok(())
     }
 
     pub(super) fn configure(&mut self, config: StreamConfig) -> io::Result<()> {
@@ -230,20 +222,13 @@ impl Active {
         Ok(())
     }
 
-    fn report(&mut self, event: playback::Event) -> io::Result<()> {
+    fn report(&mut self, event: playback::Event) {
         use playback::Event as Playback;
-        if matches!(self.phase, Phase::Stopping) {
-            if matches!(event, Playback::Connecting) {
-                self.stop_handler_ready = true;
-                self.worker.stop()?;
-            }
-            return Ok(());
+        if self.worker.stopping() {
+            return;
         }
         match event {
-            Playback::Connecting => {
-                self.stop_handler_ready = true;
-                self.phase = Phase::Connecting;
-            }
+            Playback::Connecting => self.phase = Phase::Connecting,
             Playback::Reconnecting { reason, .. } => {
                 self.target_kbps = None;
                 self.source_rate_hz = None;
@@ -320,7 +305,6 @@ impl Active {
                 self.phase = Phase::Closed;
             }
         }
-        Ok(())
     }
 
     fn set_applied_settings(&mut self, config: StreamConfig, target_kbps: u32) {

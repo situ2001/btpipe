@@ -1,3 +1,4 @@
+mod endpoint;
 mod session;
 mod signaling;
 mod stream;

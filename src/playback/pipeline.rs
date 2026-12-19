@@ -1,5 +1,6 @@
 use super::{
     Event, StreamConfig, VolumeState,
+    lifecycle::{Idle, Lifecycle},
     telemetry::{LevelMeter, StreamTrends},
 };
 use crate::{
@@ -19,26 +20,8 @@ use std::{
 };
 use tracing::{Level, enabled, info, trace};
 
-const WAIT_AFTER: Duration = Duration::from_secs(1);
-const SUSPEND_AFTER_WAIT: Duration = Duration::from_secs(4);
-
-enum Activity {
-    Buffering(Instant),
-    Sending(Instant),
-    Waiting { suspend_at: Option<Instant> },
-    Suspended,
-}
-
-impl Activity {
-    fn waiting(now: Instant) -> Self {
-        Self::Waiting {
-            suspend_at: Some(now + SUSPEND_AFTER_WAIT),
-        }
-    }
-}
-
 pub(super) struct Output<'a> {
-    activity: Activity,
+    lifecycle: &'a mut Lifecycle,
     encoder: StreamEncoder,
     config: StreamConfig,
     sent_samples: u64,
@@ -118,9 +101,11 @@ impl<'a> Output<'a> {
         sent_before: Duration,
         metering: bool,
         trends: Option<StreamTrends>,
+        lifecycle: &'a mut Lifecycle,
     ) -> Self {
+        lifecycle.output_ready(Instant::now());
         Self {
-            activity: Activity::waiting(Instant::now()),
+            lifecycle,
             encoder,
             config,
             sent_samples: 0,
@@ -171,15 +156,9 @@ impl<'a> Output<'a> {
                 return Ok(Some(next));
             }
 
-            if driver.is_suspended() {
-                if !matches!(self.activity, Activity::Suspended) {
-                    capture.mark_discontinuity()?;
-                    self.mark_suspended();
-                }
-            } else if matches!(self.activity, Activity::Suspended) {
-                // The headset started the endpoint while capture was idle.
-                self.wait_for_audio(inputs.input, Instant::now());
-            }
+            self.sync_endpoint(driver.is_suspended(), inputs.input, || {
+                capture.mark_discontinuity()
+            })?;
 
             let block = capture.read_block()?;
             let has_block = block.is_some();
@@ -190,9 +169,7 @@ impl<'a> Output<'a> {
                 if driver.is_suspended() {
                     driver.resume()?;
                 }
-                if !matches!(self.activity, Activity::Sending(_)) {
-                    self.begin_buffering(inputs.input, Instant::now());
-                }
+                self.pcm_received(inputs.input);
                 if let Some(packet) = self.submit(driver, block.samples)? {
                     delay.flush(driver.take_delay_report(), Some(capture), self.report);
                     if !self.record_sent(packet)? {
@@ -311,13 +288,30 @@ impl<'a> Output<'a> {
         Ok(())
     }
 
-    // START can succeed before LDAC produces a packet. Track even one block
-    // so the next gap discards it without reporting unsent samples as progress.
-    fn begin_buffering(&mut self, input: Input, now: Instant) {
-        if matches!(self.activity, Activity::Suspended) {
+    fn sync_endpoint(
+        &mut self,
+        suspended: bool,
+        input: Input,
+        discard: impl FnOnce() -> io::Result<()>,
+    ) -> io::Result<()> {
+        match (suspended, self.lifecycle.is_suspended()) {
+            (true, false) => {
+                discard()?;
+                self.mark_suspended();
+            }
+            (false, true) => {
+                self.lifecycle.peer_started(Instant::now());
+                self.wait_for_audio(input);
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn pcm_received(&mut self, input: Input) {
+        if self.lifecycle.pcm_received() {
             (self.report)(Event::WaitingForAudio(input));
         }
-        self.activity = Activity::Buffering(now);
     }
 
     fn submit(
@@ -386,9 +380,7 @@ impl<'a> Output<'a> {
         let previous = self.sent_duration();
         self.sent_samples += u64::from(samples);
         let sent = self.sent_duration();
-        let was_waiting = !matches!(self.activity, Activity::Sending(_));
-        self.activity = Activity::Sending(completed);
-        if was_waiting || sent.as_secs() > previous.as_secs() {
+        if self.lifecycle.packet_sent(completed) || sent.as_secs() > previous.as_secs() {
             (self.report)(Event::Progress { sent });
         }
         Ok(true)
@@ -402,14 +394,13 @@ impl<'a> Output<'a> {
         }
     }
 
-    fn wait_for_audio(&mut self, input: Input, now: Instant) {
-        self.activity = Activity::waiting(now);
+    fn wait_for_audio(&mut self, input: Input) {
         self.discontinuity();
         (self.report)(Event::WaitingForAudio(input));
     }
 
     fn mark_suspended(&mut self) {
-        self.activity = Activity::Suspended;
+        self.lifecycle.mark_suspended();
         self.discontinuity();
         (self.report)(Event::Suspended);
     }
@@ -430,34 +421,25 @@ impl<'a> Output<'a> {
         suspend: impl FnOnce() -> io::Result<bool>,
         discard: impl FnOnce() -> io::Result<()>,
     ) -> io::Result<Option<Instant>> {
-        match self.activity {
-            Activity::Sending(last) | Activity::Buffering(last) => {
-                let deadline = last + WAIT_AFTER;
-                if now < deadline {
-                    return Ok(Some(deadline));
-                }
+        match self.lifecycle.idle(now) {
+            Idle::Sleep(deadline) => Ok(deadline),
+            Idle::WaitForAudio(suspend_at) => {
                 discard()?;
-                self.wait_for_audio(input, now);
-                return Ok(Some(now + SUSPEND_AFTER_WAIT));
+                self.wait_for_audio(input);
+                Ok(Some(suspend_at))
             }
-            Activity::Waiting {
-                suspend_at: Some(deadline),
-            } => {
-                if now < deadline {
-                    return Ok(Some(deadline));
-                }
+            Idle::RequestSuspend => {
                 let suspended = suspend()?;
                 discard()?;
                 if suspended {
                     self.mark_suspended();
                 } else {
+                    self.lifecycle.suspend_rejected();
                     self.discontinuity();
-                    self.activity = Activity::Waiting { suspend_at: None };
                 }
+                Ok(None)
             }
-            Activity::Waiting { suspend_at: None } | Activity::Suspended => {}
         }
-        Ok(None)
     }
 }
 
@@ -495,11 +477,23 @@ mod tests {
             encoder::ldac::{BitDepth, Bitrate, BitrateMode},
             pcm::{FRAMES_PER_BLOCK, SAMPLES_PER_BLOCK},
         },
-        playback::telemetry::FLOOR_DB,
+        playback::{
+            lifecycle::{SUSPEND_AFTER_WAIT, WAIT_AFTER},
+            telemetry::FLOOR_DB,
+        },
     };
     use std::sync::mpsc;
 
-    fn output(report: &mut dyn FnMut(Event)) -> io::Result<Output<'_>> {
+    fn connected() -> Lifecycle {
+        let mut lifecycle = Lifecycle::new();
+        lifecycle.connected();
+        lifecycle
+    }
+
+    fn output<'a>(
+        report: &'a mut dyn FnMut(Event),
+        lifecycle: &'a mut Lifecycle,
+    ) -> io::Result<Output<'a>> {
         let config = StreamConfig::default();
         let encoder = StreamEncoder::new(
             895,
@@ -515,6 +509,7 @@ mod tests {
             Duration::ZERO,
             false,
             None,
+            lifecycle,
         ))
     }
 
@@ -548,8 +543,16 @@ mod tests {
                     reading = Some(level);
                 }
             };
-            let mut output =
-                Output::new(config, encoder, &mut report, Duration::ZERO, metering, None);
+            let mut lifecycle = connected();
+            let mut output = Output::new(
+                config,
+                encoder,
+                &mut report,
+                Duration::ZERO,
+                metering,
+                None,
+                &mut lifecycle,
+            );
             let rate = config.sample_rate.hz() as usize;
             for start in (0..rate / 20).step_by(FRAMES_PER_BLOCK) {
                 let mut block = std::array::from_fn(|i| {
@@ -586,6 +589,7 @@ mod tests {
             let encoder =
                 |mode| StreamEncoder::new(895, rate, config.channel_mode, config.bit_depth, mode);
             let mut report = |_| {};
+            let mut lifecycle = connected();
             let mut output = Output::new(
                 config,
                 encoder(BitrateMode::Auto)?,
@@ -593,6 +597,7 @@ mod tests {
                 Duration::ZERO,
                 false,
                 None,
+                &mut lifecycle,
             );
             let (_, samples) = packet(&mut output.encoder, 0.75)?;
             let now = Instant::now();
@@ -637,7 +642,8 @@ mod tests {
     -> io::Result<()> {
         let mut events = Vec::new();
         let mut report = |event| events.push(event);
-        let mut output = output(&mut report)?;
+        let mut lifecycle = connected();
+        let mut output = output(&mut report, &mut lifecycle)?;
         let start = Instant::now();
         output.record_sent(sent_packet(start))?;
         let waiting = start + WAIT_AFTER;
@@ -681,10 +687,11 @@ mod tests {
     {
         let mut events = Vec::new();
         let mut report = |event| events.push(event);
-        let mut output = output(&mut report)?;
+        let mut lifecycle = connected();
+        let mut output = output(&mut report, &mut lifecycle)?;
         output.mark_suspended();
+        output.pcm_received(Input::Hal);
         let now = Instant::now();
-        output.begin_buffering(Input::Hal, now);
         let mut pcm = [0.75; SAMPLES_PER_BLOCK];
         output.process_pcm(&mut pcm);
         assert!(output.encoder.packet(&mut pcm)?.is_none());
@@ -715,9 +722,41 @@ mod tests {
     }
 
     #[test]
+    fn peer_start_without_pcm_rearms_idle_suspend() -> io::Result<()> {
+        let mut events = Vec::new();
+        let mut report = |event| events.push(event);
+        let mut lifecycle = connected();
+        let mut output = output(&mut report, &mut lifecycle)?;
+        let mut gaps = 0;
+        for suspended in [true, true, false, false] {
+            output.sync_endpoint(suspended, Input::Tap, || {
+                gaps += 1;
+                Ok(())
+            })?;
+        }
+        assert_eq!(gaps, 1);
+        output.input_idle_deadline(
+            Input::Tap,
+            Instant::now() + SUSPEND_AFTER_WAIT,
+            || Ok(true),
+            || Ok(()),
+        )?;
+        assert!(matches!(
+            events.as_slice(),
+            [
+                Event::Suspended,
+                Event::WaitingForAudio(Input::Tap),
+                Event::Suspended,
+            ]
+        ));
+        Ok(())
+    }
+
+    #[test]
     fn initial_idle_wait_stops_scheduling_after_rejection() -> io::Result<()> {
         let mut report = |_| {};
-        let mut output = output(&mut report)?;
+        let mut lifecycle = connected();
+        let mut output = output(&mut report, &mut lifecycle)?;
         let now = Instant::now();
         let Some(deadline) =
             output.input_idle_deadline(Input::Hal, now, || panic!("early SUSPEND"), || Ok(()))?
@@ -744,7 +783,8 @@ mod tests {
     #[test]
     fn suspended_settings_only_rebuild_for_rate_or_channel_changes() -> io::Result<()> {
         let mut report = |_| {};
-        let mut output = output(&mut report)?;
+        let mut lifecycle = connected();
+        let mut output = output(&mut report, &mut lifecycle)?;
         output.mark_suspended();
         let (sender, controls) = mpsc::channel();
         let inputs = StreamInputs {
@@ -764,7 +804,7 @@ mod tests {
         assert!(sender.send(local).is_ok());
         assert_eq!(output.apply_controls(&inputs), None);
         assert_eq!(output.config, local);
-        assert!(matches!(output.activity, Activity::Suspended));
+        assert!(output.lifecycle.is_suspended());
         for next in [
             StreamConfig {
                 sample_rate: SampleRate::Hz96000,
@@ -792,7 +832,16 @@ mod tests {
             config.bitrate,
         )?;
         let mut report = |_| {};
-        let mut output = Output::new(config, encoder, &mut report, Duration::ZERO, false, None);
+        let mut lifecycle = connected();
+        let mut output = Output::new(
+            config,
+            encoder,
+            &mut report,
+            Duration::ZERO,
+            false,
+            None,
+            &mut lifecycle,
+        );
         let check_fade = |output: &mut Output<'_>| {
             let mut block = [0.5; SAMPLES_PER_BLOCK];
             output.process_pcm(&mut block);
@@ -818,7 +867,7 @@ mod tests {
             check_fade(&mut output);
         }
         let now = Instant::now();
-        output.activity = Activity::Sending(now - WAIT_AFTER);
+        output.record_sent(sent_packet(now - WAIT_AFTER))?;
         assert!(
             output
                 .input_idle_deadline(Input::Hal, now, || Ok(false), || Ok(()))?

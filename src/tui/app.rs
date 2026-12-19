@@ -181,12 +181,12 @@ impl App {
         }
         match self.focus {
             Focus::Devices => match &self.active {
-                Some(active) if matches!(active.phase, Phase::Reconnecting(_)) => {
+                Some(active) if matches!(active.phase(), Phase::Reconnecting(_)) => {
                     Context::Reconnecting
                 }
                 Some(active)
                     if active.operation == Operation::Stream
-                        && !matches!(active.phase, Phase::Stopping) =>
+                        && !matches!(active.phase(), Phase::Stopping) =>
                 {
                     if self.can_edit_settings() {
                         Context::Streaming

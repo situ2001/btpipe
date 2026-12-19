@@ -59,7 +59,7 @@ pub(super) fn render(frame: &mut Frame, area: Rect, app: &App) {
         ]);
         lines.push(Line::from(status));
         if let Some(active) = &app.active
-            && let Phase::Reconnecting(reason) = &active.phase
+            && let Phase::Reconnecting(reason) = active.phase()
         {
             lines.push(Line::from(terminal_text(reason)).fg(Color::Gray));
         }
@@ -111,7 +111,7 @@ pub(super) fn render(frame: &mut Frame, area: Rect, app: &App) {
         }
         let mut runtime = Vec::new();
         if matches!(
-            active.phase,
+            active.phase(),
             Phase::WaitingForAudio(Input::Hal) | Phase::Suspended
         ) && matches!(active.options.input, Input::Hal)
             && !active.options.auto_output
@@ -120,7 +120,7 @@ pub(super) fn render(frame: &mut Frame, area: Rect, app: &App) {
                 Line::from("  Select btpipe Output in Sound settings or your player.")
                     .fg(Color::Yellow),
             );
-        } else if matches!(active.phase, Phase::StartingTap) {
+        } else if matches!(active.phase(), Phase::StartingTap) {
             runtime.push(
                 Line::from("  Allow System Audio Recording if macOS asks.").fg(Color::Yellow),
             );
@@ -165,7 +165,7 @@ fn panel_chrome(app: &App) -> (&'static str, Color) {
         return (" Playback ", ACCENT);
     }
     let color = match &app.active {
-        Some(active) if matches!(active.phase, Phase::Sending) => Color::Green,
+        Some(active) if matches!(active.phase(), Phase::Sending) => Color::Green,
         Some(_) => ACCENT,
         None => Color::DarkGray,
     };

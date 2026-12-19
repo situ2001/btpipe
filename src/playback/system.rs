@@ -1,5 +1,6 @@
 use super::{
     Event, StreamConfig, StreamOptions, VolumeState,
+    lifecycle::Lifecycle,
     link::PlaybackLink,
     pipeline::{Output, StreamInputs},
     priority::raise_stream_thread_priority,
@@ -44,19 +45,7 @@ struct StreamState {
     options: StreamOptions,
     sent: Duration,
     trend_started: Option<Instant>,
-    retry_delay: Option<Duration>,
-}
-
-const INITIAL_RETRY: Duration = Duration::from_secs(1);
-
-impl StreamState {
-    fn connected(&mut self) {
-        self.retry_delay.get_or_insert(INITIAL_RETRY);
-    }
-
-    fn capture_ready(&mut self) {
-        self.retry_delay = Some(INITIAL_RETRY);
-    }
+    lifecycle: Lifecycle,
 }
 
 fn recover(
@@ -65,12 +54,11 @@ fn recover(
     mut attempt: impl FnMut(&mut StreamState, &mut dyn FnMut(Event)) -> io::Result<()>,
     mut wait: impl FnMut(Duration) -> io::Result<()>,
 ) -> io::Result<()> {
-    const MAX: Duration = Duration::from_secs(8);
     let mut state = StreamState {
         options,
         sent: Duration::ZERO,
         trend_started: None,
-        retry_delay: None,
+        lifecycle: Lifecycle::new(),
     };
     stream_wake::check_stop()?;
     report(Event::Connecting);
@@ -81,10 +69,10 @@ fn recover(
             return Ok(());
         };
         stream_wake::check_stop()?;
-        let Some(retry_in) = state
-            .retry_delay
-            .filter(|_| options.reconnect && transport_failed(&error))
-        else {
+        if !options.reconnect || !transport_failed(&error) {
+            return Err(error);
+        }
+        let Some(retry_in) = state.lifecycle.retry_after_transport_failure() else {
             return Err(error);
         };
         report(Event::Reconnecting {
@@ -92,7 +80,6 @@ fn recover(
             retry_in,
         });
         wait(retry_in)?;
-        state.retry_delay = Some((retry_in * 2).min(MAX));
         stream_wake::check_stop()?;
     }
 }
@@ -119,7 +106,7 @@ fn stream(
     report: &mut dyn FnMut(Event),
 ) -> io::Result<()> {
     let mut link = PlaybackLink::connect(query, takeover, || {
-        state.connected();
+        state.lifecycle.connected();
         report(Event::Negotiating);
     })?;
     let options = &mut state.options;
@@ -191,7 +178,6 @@ fn stream(
                     let started = *state.trend_started.get_or_insert_with(Instant::now);
                     StreamTrends::new(started, config.sample_rate)
                 });
-                state.capture_ready();
                 report(Event::CaptureReady {
                     input,
                     source_rate_hz: capture.source_rate_hz(),
@@ -204,12 +190,14 @@ fn stream(
                     state.sent,
                     state.options.telemetry,
                     trends,
+                    &mut state.lifecycle,
                 );
                 let result = output.run(media, capture, delay, wake, &inputs);
                 // Keep accepted live edits even if the next send or CLOSE fails.
                 state.sent = output.sent_duration();
                 state.options.config = output.config();
                 if let Some(next) = result? {
+                    state.lifecycle.reconfigure();
                     state.options.config = next;
                     return Ok(true);
                 }
@@ -258,7 +246,7 @@ mod tests {
                 &mut |_| {},
                 |state, _| {
                     if connected {
-                        state.connected();
+                        state.lifecycle.connected();
                     }
                     Err(kind.into())
                 },
@@ -292,7 +280,7 @@ mod tests {
                 if attempts == 2 {
                     return Err(ErrorKind::ConnectionRefused.into());
                 }
-                state.connected();
+                state.lifecycle.connected();
                 report(Event::Negotiating);
                 match attempts {
                     1 => {
@@ -302,7 +290,7 @@ mod tests {
                     }
                     3..=5 => Err(ErrorKind::TimedOut.into()),
                     6 => {
-                        state.capture_ready();
+                        state.lifecycle.output_ready(Instant::now());
                         Err(ErrorKind::UnexpectedEof.into())
                     }
                     _ => Ok(()),
@@ -371,7 +359,7 @@ mod tests {
             |state, _| {
                 attempts += 1;
                 assert_eq!(attempts, 1);
-                state.connected();
+                state.lifecycle.connected();
                 Err(ErrorKind::NotConnected.into())
             },
             |_| Err(ErrorKind::Interrupted.into()),

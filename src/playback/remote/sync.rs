@@ -1,9 +1,9 @@
-use crate::bluetooth::{
-    REQUEST_TIMEOUT,
-    avrcp::{MAX_VOLUME, VolumeCommand, VolumeReply},
-};
+mod transactions;
+
+use crate::bluetooth::avrcp::{MAX_VOLUME, VolumeCommand, VolumeReply};
 use std::{io, time::Instant};
 use tracing::info;
+use transactions::Transactions;
 
 pub(super) trait VolumeIo {
     fn scalar(&self) -> io::Result<f32>;
@@ -15,17 +15,8 @@ pub(super) trait VolumeIo {
     fn send(&mut self, label: u8, command: VolumeCommand) -> io::Result<Instant>;
 }
 
-struct PendingVolume {
-    label: u8,
-    expected: f32,
-    deadline: Instant,
-}
-
 pub(super) struct VolumeSession {
-    next_label: u8,
-    subscription: u8,
-    interim_deadline: Option<Instant>,
-    pending: Option<PendingVolume>,
+    transactions: Transactions,
     peer_level: Option<u8>,
     last_hal_scalar: f32,
     hardware_active: bool,
@@ -34,31 +25,12 @@ pub(super) struct VolumeSession {
 impl VolumeSession {
     pub(super) fn start(io: &mut impl VolumeIo) -> io::Result<Self> {
         let last_hal_scalar = io.scalar()?;
-        let sent = io.send(0, VolumeCommand::Subscribe)?;
         Ok(Self {
-            next_label: 1,
-            subscription: 0,
-            interim_deadline: Some(sent + REQUEST_TIMEOUT),
-            pending: None,
+            transactions: Transactions::start(io)?,
             peer_level: None,
             last_hal_scalar,
             hardware_active: false,
         })
-    }
-
-    fn send(
-        &mut self,
-        io: &mut impl VolumeIo,
-        command: VolumeCommand,
-        reserved: Option<u8>,
-    ) -> io::Result<(u8, Instant)> {
-        let mut label = self.next_label;
-        if reserved == Some(label) {
-            label = (label + 1) & 0x0f;
-        }
-        let sent = io.send(label, command)?;
-        self.next_label = (label + 1) & 0x0f;
-        Ok((label, sent + REQUEST_TIMEOUT))
     }
 
     fn publish(&mut self, io: &mut impl VolumeIo, expected: f32, level: u8) -> io::Result<()> {
@@ -76,7 +48,7 @@ impl VolumeSession {
         let Some(peer_level) = self.peer_level else {
             return Ok(());
         };
-        if self.pending.is_some() {
+        if self.transactions.writing() {
             return Ok(());
         }
 
@@ -84,13 +56,7 @@ impl VolumeSession {
         self.last_hal_scalar = scalar;
         let level = (scalar.clamp(0.0, 1.0) * f32::from(MAX_VOLUME)).round() as u8;
         if level != peer_level {
-            let (label, deadline) =
-                self.send(io, VolumeCommand::Set(level), Some(self.subscription))?;
-            self.pending = Some(PendingVolume {
-                label,
-                expected: scalar,
-                deadline,
-            });
+            self.transactions.set(io, level, scalar)?;
         } else if !self.hardware_active {
             self.publish(io, scalar, peer_level)?;
         }
@@ -112,35 +78,30 @@ impl VolumeSession {
         reply: VolumeReply,
     ) -> io::Result<()> {
         match reply {
-            VolumeReply::Interim(level) | VolumeReply::Changed(level)
-                if label == self.subscription =>
-            {
-                self.observe_headset_volume(level);
-                self.interim_deadline = None;
-                if matches!(reply, VolumeReply::Changed(_)) {
-                    let reserved = self.pending.as_ref().map(|pending| pending.label);
-                    let (label, deadline) = self.send(io, VolumeCommand::Subscribe, reserved)?;
-                    self.subscription = label;
-                    self.interim_deadline = Some(deadline);
+            VolumeReply::Interim(level) | VolumeReply::Changed(level) => {
+                if !self.transactions.notification(
+                    io,
+                    label,
+                    matches!(reply, VolumeReply::Changed(_)),
+                )? {
+                    return Ok(());
                 }
-                if self.pending.is_none() {
+                self.observe_headset_volume(level);
+                if !self.transactions.writing() {
                     self.publish(io, self.last_hal_scalar, level)?;
                     self.local_changed(io)?;
                 }
             }
             VolumeReply::Set(level) => {
-                let Some(pending) = self.pending.take_if(|set| set.label == label) else {
+                let Some(expected) = self.transactions.acknowledge(label) else {
                     return Ok(());
                 };
                 self.observe_headset_volume(level);
-                self.publish(io, pending.expected, level)?;
+                self.publish(io, expected, level)?;
                 // A conditional commit leaves a newer slider change in HAL.
                 self.local_changed(io)?;
             }
-            VolumeReply::Rejected
-                if label == self.subscription
-                    || self.pending.as_ref().is_some_and(|set| set.label == label) =>
-            {
+            VolumeReply::Rejected if self.transactions.reserves(label) => {
                 return Err(io::Error::new(
                     io::ErrorKind::Unsupported,
                     "headset rejected AVRCP absolute volume",
@@ -152,10 +113,7 @@ impl VolumeSession {
     }
 
     pub(super) fn deadline(&self) -> Option<Instant> {
-        self.interim_deadline
-            .into_iter()
-            .chain(self.pending.iter().map(|set| set.deadline))
-            .min()
+        self.transactions.deadline()
     }
 
     pub(super) fn check_deadline(&self, now: Instant) -> io::Result<()> {
@@ -176,6 +134,7 @@ impl VolumeSession {
 )]
 mod tests {
     use super::*;
+    use crate::bluetooth::REQUEST_TIMEOUT;
 
     struct Script {
         scalar: f32,

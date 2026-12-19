@@ -1,9 +1,12 @@
+mod lifecycle;
+
 use super::protocol::Event;
 use crate::{
     audio::{capture::Input, encoder::ldac::BitrateMode, hal::OutputRoute},
     playback::{self, StreamConfig},
 };
 use clap::ValueEnum;
+use lifecycle::Lifecycle;
 use std::{
     env,
     io::{self, BufRead, BufReader, Write},
@@ -32,11 +35,12 @@ pub(super) struct Options {
 
 pub(super) enum Update {
     Event(Event),
-    Finished(ExitStatus),
+    Finished { failure: Option<ExitStatus> },
 }
 
 pub(super) struct Worker {
     child: Child,
+    lifecycle: Lifecycle,
     events: Receiver<io::Result<Event>>,
     route_on_capture: bool,
     // Fields drop after Worker::drop has reaped a force-quit child.
@@ -106,6 +110,7 @@ impl Worker {
         let (sender, events) = mpsc::channel();
         let worker = Self {
             child,
+            lifecycle: Lifecycle::new(operation),
             events,
             route_on_capture: operation == Operation::Stream
                 && options.auto_output
@@ -139,11 +144,15 @@ impl Worker {
         match self.events.try_recv() {
             Ok(event) => {
                 let event = event?;
+                if matches!(event, Event::Playback(playback::Event::Connecting)) {
+                    self.lifecycle
+                        .handler_ready(|| terminate(&mut self.child))?;
+                }
                 // Restore default output while waiting for a disconnected headset.
                 if matches!(event, Event::Playback(playback::Event::Reconnecting { .. }))
                     && self.output_route.take().is_some()
                 {
-                    self.route_on_capture = true;
+                    self.route_on_capture = !self.stopping();
                 }
                 // CaptureReady repeats on reconfiguration. Never override a later manual switch.
                 if matches!(event, Event::Playback(playback::Event::CaptureReady { .. }))
@@ -155,23 +164,35 @@ impl Worker {
                 Ok(Some(Update::Event(event)))
             }
             Err(TryRecvError::Empty) => Ok(None),
-            Err(TryRecvError::Disconnected) => Ok(self.child.try_wait()?.map(Update::Finished)),
+            Err(TryRecvError::Disconnected) => {
+                Ok(self.child.try_wait()?.map(|status| Update::Finished {
+                    failure: self.lifecycle.exited(status),
+                }))
+            }
         }
+    }
+
+    pub(super) fn stopping(&self) -> bool {
+        self.lifecycle.stopping()
     }
 
     pub(super) fn stop(&mut self) -> io::Result<()> {
         self.route_on_capture = false;
-        if self.child.try_wait()?.is_none() {
-            // SAFETY: An unreaped Child owns this PID, so it cannot have been reused.
-            if unsafe { libc::kill(self.child.id().cast_signed(), libc::SIGTERM) } != 0 {
-                let error = io::Error::last_os_error();
-                if error.raw_os_error() != Some(libc::ESRCH) {
-                    return Err(error);
-                }
+        self.lifecycle.stop(|| terminate(&mut self.child))
+    }
+}
+
+fn terminate(child: &mut Child) -> io::Result<()> {
+    if child.try_wait()?.is_none() {
+        // SAFETY: An unreaped Child owns this PID, so it cannot have been reused.
+        if unsafe { libc::kill(child.id().cast_signed(), libc::SIGTERM) } != 0 {
+            let error = io::Error::last_os_error();
+            if error.raw_os_error() != Some(libc::ESRCH) {
+                return Err(error);
             }
         }
-        Ok(())
     }
+    Ok(())
 }
 
 impl Drop for Worker {
@@ -202,6 +223,7 @@ mod tests {
         let group = child.id().cast_signed();
         let worker = Worker {
             child,
+            lifecycle: Lifecycle::new(Operation::Stream),
             events: mpsc::channel().1,
             route_on_capture: false,
             output_route: None,

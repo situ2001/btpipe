@@ -1,4 +1,5 @@
 mod contract;
+mod lifecycle;
 mod link;
 mod pipeline;
 mod priority;

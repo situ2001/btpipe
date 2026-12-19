@@ -21,7 +21,7 @@ impl App {
                 active.operation == Operation::Stream
                     && !active.applying_settings
                     && matches!(
-                        active.phase,
+                        active.phase(),
                         Phase::Sending | Phase::WaitingForAudio(_) | Phase::Suspended
                     )
                     && supported

@@ -1,5 +1,6 @@
 use super::{
     Event, StreamConfig,
+    lifecycle::Lifecycle,
     link::PlaybackLink,
     pipeline::{Output, time_for_samples},
 };
@@ -38,14 +39,26 @@ fn play(
     const AMPLITUDE: f32 = 0.2;
 
     report(Event::Connecting);
-    let mut link = PlaybackLink::connect(query, takeover, || report(Event::Negotiating))?;
+    let mut lifecycle = Lifecycle::new();
+    let mut link = PlaybackLink::connect(query, takeover, || {
+        lifecycle.connected();
+        report(Event::Negotiating);
+    })?;
     let config = StreamConfig {
         bitrate: BitrateMode::Fixed(Bitrate::DEFAULT),
         ..StreamConfig::default()
     };
     let sent = link.with_stream(config, report, |media, encoder, _, _, report| {
         let mut driver = media.drive(wake)?;
-        let mut output = Output::new(config, encoder, report, Duration::ZERO, metering, None);
+        let mut output = Output::new(
+            config,
+            encoder,
+            report,
+            Duration::ZERO,
+            metering,
+            None,
+            &mut lifecycle,
+        );
         let phase_per_frame = TAU * TONE_HZ / f64::from(SAMPLE_RATE);
         let start = Instant::now();
         let mut block = [0.0; SAMPLES_PER_BLOCK];

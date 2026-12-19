@@ -83,7 +83,7 @@ pub(super) fn render(
 }
 
 fn device_badge(active: &Active) -> Span<'static> {
-    match (active.operation, &active.phase) {
+    match (active.operation, active.phase()) {
         (Operation::Probe, _) => Span::raw("● Probing").fg(ACCENT),
         (_, Phase::Configured | Phase::StartingTap) => Span::raw("● Connecting").fg(ACCENT),
         _ => super::active_badge(active),

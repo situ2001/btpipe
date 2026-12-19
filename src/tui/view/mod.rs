@@ -206,7 +206,7 @@ fn footer_lines(
 }
 
 fn active_badge(active: &Active) -> Span<'static> {
-    let (label, color) = match (active.operation, &active.phase) {
+    let (label, color) = match (active.operation, active.phase()) {
         (Operation::Probe, _) => ("● Probing LDAC", ACCENT),
         (_, Phase::Reconnecting(_)) => ("● Reconnecting…", Color::Yellow),
         (_, Phase::Connecting) => ("● Connecting", ACCENT),
