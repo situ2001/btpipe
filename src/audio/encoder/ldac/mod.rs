@@ -237,7 +237,7 @@ impl Encoder {
         Ok(())
     }
 
-    pub fn set_depth(&mut self, depth: BitDepth, bitrate: Bitrate) -> io::Result<()> {
+    pub fn reset(&mut self, depth: BitDepth, bitrate: Bitrate) -> io::Result<()> {
         let mut encoder = Self::with_format(
             self.mtu as u16,
             bitrate,
@@ -484,7 +484,7 @@ mod tests {
             }
             assert_eq!(last_kbps, Some(bitrate.kbps()));
         }
-        encoder.set_depth(BitDepth::S24, Bitrate::DEFAULT).unwrap();
+        encoder.reset(BitDepth::S24, Bitrate::DEFAULT).unwrap();
         let (next_sequence, next_timestamp) = (0..24)
             .find_map(|_| {
                 let packet = encoder.packet(&mut pcm).unwrap()?;

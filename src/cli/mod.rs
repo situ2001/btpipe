@@ -247,13 +247,7 @@ impl BitrateArg {
             Self::AutoMax(kbps) => Bitrate::TIERS
                 .into_iter()
                 .find(|bitrate| bitrate.kbps_at(rate) == kbps)
-                .map(|ceiling| {
-                    if ceiling == Bitrate::HQ {
-                        BitrateMode::Auto
-                    } else {
-                        BitrateMode::AutoMax(ceiling)
-                    }
-                })
+                .map(BitrateMode::auto_max)
                 .ok_or_else(|| {
                     format!(
                         "unsupported ABR ceiling {kbps} kbps at {} Hz; choose {} kbps",

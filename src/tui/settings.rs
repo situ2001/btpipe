@@ -1,7 +1,7 @@
 use crate::{
     audio::{
         dsp::CrossfeedMode,
-        encoder::ldac::{BitDepth, Bitrate, BitrateMode, ChannelMode},
+        encoder::ldac::{BitDepth, BitrateMode, ChannelMode},
         pcm::SampleRate,
     },
     playback::StreamConfig,
@@ -43,19 +43,6 @@ pub(super) struct SettingsEditor {
     channel_modes: Vec<ChannelMode>,
 }
 
-const BITRATE_MODES: [BitrateMode; 6] = [
-    BitrateMode::AutoMax(Bitrate::MQ),
-    BitrateMode::AutoMax(Bitrate::SQ),
-    BitrateMode::Auto,
-    BitrateMode::Fixed(Bitrate::MQ),
-    BitrateMode::Fixed(Bitrate::SQ),
-    BitrateMode::Fixed(Bitrate::HQ),
-];
-
-fn bitrates() -> impl Iterator<Item = BitrateMode> {
-    BITRATE_MODES.into_iter()
-}
-
 fn position<T: PartialEq>(mut options: impl Iterator<Item = T>, current: &T) -> usize {
     let Some(index) = options.position(|value| &value == current) else {
         unreachable!("a slider value must be one of its choices");
@@ -83,9 +70,6 @@ impl SettingsEditor {
         if !channel_modes.contains(&draft.channel_mode) {
             draft.channel_mode = channel_modes[0];
         }
-        if !BITRATE_MODES.contains(&draft.bitrate) {
-            draft.bitrate = BitrateMode::Auto;
-        }
         Self {
             draft,
             focus: Slider::Rate,
@@ -106,7 +90,7 @@ impl SettingsEditor {
             Slider::Rate => self.draft.sample_rate = self.rates[index],
             Slider::Depth => self.draft.bit_depth = BitDepth::OPTIONS[index],
             Slider::Bitrate => {
-                let Some(mode) = bitrates().nth(index) else {
+                let Some(mode) = BitrateMode::choices().nth(index) else {
                     unreachable!("the bitrate slider index is in range");
                 };
                 self.draft.bitrate = mode;
@@ -127,8 +111,11 @@ impl SettingsEditor {
                 BitDepth::OPTIONS.len(),
             ),
             Slider::Bitrate => {
-                let modes = bitrates();
-                (position(bitrates(), &self.draft.bitrate), modes.count())
+                let modes = BitrateMode::choices();
+                (
+                    position(BitrateMode::choices(), &self.draft.bitrate),
+                    modes.count(),
+                )
             }
             Slider::Channel => (
                 position(self.channel_modes.iter().copied(), &self.draft.channel_mode),
@@ -158,7 +145,7 @@ impl SettingsEditor {
                 .iter()
                 .map(|depth| depth.label().to_owned())
                 .collect(),
-            Slider::Bitrate => bitrates()
+            Slider::Bitrate => BitrateMode::choices()
                 .map(|mode| mode.label(self.draft.sample_rate))
                 .collect(),
             Slider::Channel => self
@@ -177,6 +164,7 @@ impl SettingsEditor {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::audio::encoder::ldac::Bitrate;
 
     #[test]
     fn skips_unavailable_rates_and_keeps_the_selected_bitrate_preset() {

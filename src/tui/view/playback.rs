@@ -176,21 +176,7 @@ fn status_badge(active: Option<&Active>) -> Span<'static> {
     let Some(active) = active else {
         return Span::raw("○ Idle").fg(Color::DarkGray);
     };
-    let (label, color) = match (active.operation, &active.phase) {
-        (Operation::Probe, _) => ("● Probing LDAC", ACCENT),
-        (_, Phase::Reconnecting(_)) => ("● Reconnecting…", Color::Yellow),
-        (_, Phase::Connecting) => ("● Connecting", ACCENT),
-        (_, Phase::Negotiating) => ("● Negotiating LDAC", ACCENT),
-        (_, Phase::Configured) => ("● Opening audio", ACCENT),
-        (_, Phase::StartingTap) => ("● Starting Process Tap", Color::Yellow),
-        (_, Phase::WaitingForAudio(_)) => ("● Waiting for audio", Color::Yellow),
-        (_, Phase::Suspended) => ("● Suspended", Color::Yellow),
-        (Operation::Test, Phase::Sending) => ("● Test tone", Color::Green),
-        (_, Phase::Sending) => ("● Streaming", Color::Green),
-        (_, Phase::Closed) => ("○ Stream closed", Color::Gray),
-        (_, Phase::Stopping) => ("● Stopping", Color::Yellow),
-    };
-    Span::raw(label).fg(color).bold()
+    super::active_badge(active).bold()
 }
 
 fn signal_path_line(active: &Active) -> Option<Line<'static>> {

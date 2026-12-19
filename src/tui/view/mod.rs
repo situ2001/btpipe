@@ -7,8 +7,9 @@ mod spectrum;
 mod trends;
 
 use super::{
-    app::App,
+    app::{Active, App, Phase},
     bindings::{Action, Context},
+    process::Operation,
 };
 use crate::{audio::capture::Input, bluetooth::Backend, keyboards::Registry};
 use ratatui::{
@@ -210,6 +211,24 @@ fn footer_lines(
     }
     lines.push(Line::from(current));
     lines
+}
+
+fn active_badge(active: &Active) -> Span<'static> {
+    let (label, color) = match (active.operation, &active.phase) {
+        (Operation::Probe, _) => ("● Probing LDAC", ACCENT),
+        (_, Phase::Reconnecting(_)) => ("● Reconnecting…", Color::Yellow),
+        (_, Phase::Connecting) => ("● Connecting", ACCENT),
+        (_, Phase::Negotiating) => ("● Negotiating LDAC", ACCENT),
+        (_, Phase::Configured) => ("● Opening audio", ACCENT),
+        (_, Phase::StartingTap) => ("● Starting Process Tap", Color::Yellow),
+        (_, Phase::WaitingForAudio(_)) => ("● Waiting for audio", Color::Yellow),
+        (_, Phase::Suspended) => ("● Suspended", Color::Yellow),
+        (Operation::Test, Phase::Sending) => ("● Test tone", Color::Green),
+        (_, Phase::Sending) => ("● Streaming", Color::Green),
+        (_, Phase::Closed) => ("○ Stream closed", Color::Gray),
+        (_, Phase::Stopping) => ("● Stopping", Color::Yellow),
+    };
+    Span::raw(label).fg(color)
 }
 
 fn panel(title: &str) -> Block<'_> {

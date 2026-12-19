@@ -1,4 +1,4 @@
-use crate::playback::StreamConfig;
+use crate::{audio::encoder::ldac::BitrateMode, playback::StreamConfig};
 use objc2::AnyThread;
 use objc2_foundation::{NSString, NSUserDefaults};
 use std::{collections::HashMap, io};
@@ -95,7 +95,23 @@ impl Preferences {
 }
 
 fn decode_profiles(raw: &str) -> HashMap<String, StreamConfig> {
-    serde_json::from_str(raw).unwrap_or_default()
+    let Ok(profiles) = serde_json::from_str::<HashMap<String, serde_json::Value>>(raw) else {
+        return HashMap::new();
+    };
+    profiles
+        .into_iter()
+        .filter_map(|(address, mut profile)| {
+            // A legacy ABR floor has no equivalent ceiling. Keep the other settings.
+            if profile["bitrate"].get("AutoMin").is_some() {
+                profile["bitrate"] = serde_json::json!(BitrateMode::Auto);
+            }
+            let mut config: StreamConfig = serde_json::from_value(profile).ok()?;
+            if !BitrateMode::choices().any(|mode| mode == config.bitrate) {
+                config.bitrate = BitrateMode::Auto;
+            }
+            Some((address, config))
+        })
+        .collect()
 }
 
 fn encode_profiles(profiles: &HashMap<String, StreamConfig>) -> Option<String> {
@@ -107,9 +123,34 @@ mod tests {
     use super::*;
     use crate::audio::{
         dsp::CrossfeedMode,
-        encoder::ldac::{BitDepth, Bitrate, BitrateMode, ChannelMode},
+        encoder::ldac::{BitDepth, Bitrate, ChannelMode},
         pcm::SampleRate,
     };
+
+    #[test]
+    fn migrates_retired_bitrates_per_device() {
+        let profiles = decode_profiles(
+            r#"{
+            "AA": {"sample_rate":"Hz96000","bit_depth":"S24","bitrate":{"AutoMin":660},
+                   "channel_mode":"DualChannel","crossfeed":"Bs2b"},
+            "BB": {"sample_rate":"Hz48000","bit_depth":"S16","bitrate":{"Fixed":492}},
+            "CC": {"sample_rate":"Hz44100","bit_depth":"Float32","bitrate":{"Fixed":660}}
+        }"#,
+        );
+        assert_eq!(
+            profiles["AA"],
+            StreamConfig {
+                sample_rate: SampleRate::Hz96000,
+                bit_depth: BitDepth::S24,
+                bitrate: BitrateMode::Auto,
+                channel_mode: ChannelMode::DualChannel,
+                crossfeed: CrossfeedMode::Bs2b,
+            }
+        );
+        assert_eq!(profiles["BB"].bitrate, BitrateMode::Auto);
+        assert_eq!(profiles["BB"].bit_depth, BitDepth::S16);
+        assert_eq!(profiles["CC"].bitrate, BitrateMode::Fixed(Bitrate::SQ));
+    }
 
     #[test]
     fn device_profiles_round_trip_per_normalized_address() {

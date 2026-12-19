@@ -12,6 +12,21 @@ pub(crate) enum BitrateMode {
 }
 
 impl BitrateMode {
+    pub(crate) fn auto_max(ceiling: Bitrate) -> Self {
+        if ceiling == Bitrate::HQ {
+            Self::Auto
+        } else {
+            Self::AutoMax(ceiling)
+        }
+    }
+
+    pub(crate) fn choices() -> impl Iterator<Item = Self> {
+        Bitrate::TIERS
+            .into_iter()
+            .map(Self::auto_max)
+            .chain(Bitrate::TIERS.into_iter().map(Self::Fixed))
+    }
+
     pub(crate) fn is_auto(self) -> bool {
         matches!(self, Self::Auto | Self::AutoMax(_))
     }
@@ -43,6 +58,7 @@ pub(crate) struct StreamEncoder {
     abr: Option<Abr>,
     mode: BitrateMode,
     target: Bitrate,
+    reset_pending: bool,
 }
 
 impl StreamEncoder {
@@ -60,6 +76,7 @@ impl StreamEncoder {
             abr,
             mode,
             target,
+            reset_pending: false,
         })
     }
 
@@ -75,7 +92,8 @@ impl StreamEncoder {
             (self.target, None)
         };
         if depth != self.encoder.depth {
-            self.encoder.set_depth(depth, target)?;
+            self.encoder.reset(depth, target)?;
+            self.reset_pending = false;
         } else if changed_mode {
             self.encoder.set_bitrate(target)?;
         }
@@ -87,7 +105,17 @@ impl StreamEncoder {
         Ok(())
     }
 
+    pub(crate) fn discontinuity(&mut self) {
+        // Waiting and SUSPEND can describe the same gap. Discard libldac's
+        // buffered PCM and encoded frames once, before the next input block.
+        self.reset_pending = true;
+    }
+
     pub(crate) fn packet(&mut self, pcm: &mut PcmBlock) -> io::Result<Option<Packet<'_>>> {
+        if self.reset_pending {
+            self.encoder.reset(self.encoder.depth, self.target)?;
+            self.reset_pending = false;
+        }
         self.encoder.packet(pcm)
     }
 

@@ -56,7 +56,7 @@ pub(super) fn render(
             .as_deref()
             .is_some_and(|address| address == device.normalized_address());
         let status = if is_active && let Some(session) = active {
-            active_badge(session)
+            device_badge(session)
         } else {
             match (device.connected, device.paired) {
                 (true, true) => Span::raw("● Connected").fg(Color::Green),
@@ -85,19 +85,10 @@ pub(super) fn render(
     frame.render_stateful_widget(list, area, &mut devices.list);
 }
 
-fn active_badge(active: &Active) -> Span<'static> {
-    if active.operation == Operation::Probe {
-        return Span::raw("● Probing").fg(ACCENT);
-    }
-    match active.phase {
-        Phase::Sending if active.operation == Operation::Test => {
-            Span::raw("● Test tone").fg(Color::Green)
-        }
-        Phase::Sending => Span::raw("● Streaming").fg(Color::Green),
-        Phase::WaitingForAudio(_) => Span::raw("● Waiting for audio").fg(Color::Yellow),
-        Phase::Suspended => Span::raw("● Suspended").fg(Color::Yellow),
-        Phase::Reconnecting(_) => Span::raw("● Reconnecting…").fg(Color::Yellow),
-        Phase::Stopping => Span::raw("● Stopping").fg(Color::Yellow),
-        _ => Span::raw("● Connecting").fg(ACCENT),
+fn device_badge(active: &Active) -> Span<'static> {
+    match (active.operation, &active.phase) {
+        (Operation::Probe, _) => Span::raw("● Probing").fg(ACCENT),
+        (_, Phase::Configured | Phase::StartingTap) => Span::raw("● Connecting").fg(ACCENT),
+        _ => super::active_badge(active),
     }
 }

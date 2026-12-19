@@ -44,20 +44,8 @@ pub(super) struct Output<'a> {
     report: &'a mut dyn FnMut(Event),
     sent_before: Duration,
     meter: Option<Box<LevelMeter>>,
-    live: Option<LiveTelemetry>,
+    trends: Option<StreamTrends>,
     dsp: DspProcessor,
-}
-
-pub(super) struct LiveTelemetry {
-    trends: StreamTrends,
-}
-
-impl LiveTelemetry {
-    pub(super) fn new(started: Instant, rate: SampleRate) -> Self {
-        Self {
-            trends: StreamTrends::new(started, rate),
-        }
-    }
 }
 
 pub(super) struct StreamInputs<'a> {
@@ -67,6 +55,24 @@ pub(super) struct StreamInputs<'a> {
     pub(super) rates: &'a [SampleRate],
     pub(super) modes: &'a [ChannelMode],
     pub(super) follow_rate: bool,
+}
+
+impl StreamInputs<'_> {
+    pub(super) fn follow_source(
+        &self,
+        config: StreamConfig,
+        source_rate_hz: u32,
+    ) -> Option<StreamConfig> {
+        let target = SampleRate::from_hz(source_rate_hz)?;
+        if !self.follow_rate || target == config.sample_rate || !self.rates.contains(&target) {
+            return None;
+        }
+        info!(source_rate_hz, "Following source sample rate");
+        Some(StreamConfig {
+            sample_rate: target,
+            ..config
+        })
+    }
 }
 
 struct SubmittedPacket {
@@ -111,7 +117,7 @@ impl<'a> Output<'a> {
         report: &'a mut dyn FnMut(Event),
         sent_before: Duration,
         metering: bool,
-        live: Option<LiveTelemetry>,
+        trends: Option<StreamTrends>,
     ) -> Self {
         Self {
             activity: Activity::waiting(Instant::now()),
@@ -121,7 +127,7 @@ impl<'a> Output<'a> {
             report,
             sent_before,
             meter: metering.then(|| Box::new(LevelMeter::new(config.sample_rate))),
-            live,
+            trends,
             dsp: DspProcessor::new(config.sample_rate, config.crossfeed),
         }
     }
@@ -167,7 +173,10 @@ impl<'a> Output<'a> {
             }
 
             if driver.is_suspended() {
-                self.mark_suspended();
+                if !matches!(self.activity, Activity::Suspended) {
+                    capture.mark_discontinuity();
+                    self.mark_suspended();
+                }
             } else if matches!(self.activity, Activity::Suspended) {
                 // The headset started the endpoint while capture was idle.
                 self.wait_for_audio(inputs.input, Instant::now());
@@ -176,7 +185,7 @@ impl<'a> Output<'a> {
             let block = capture.read_block()?;
             let has_block = block.is_some();
             if block.as_ref().is_some_and(|block| block.discontinuity) {
-                self.dsp.discontinuity();
+                self.discontinuity();
             }
             if let Some(block) = block
                 && let Some(packet) = self.submit(driver, block.samples)?
@@ -194,8 +203,14 @@ impl<'a> Output<'a> {
             wait = if has_block {
                 InputWait::Ready
             } else {
+                let previous = std::mem::discriminant(&self.activity);
                 let idle =
                     self.input_idle_deadline(inputs.input, Instant::now(), || driver.suspend())?;
+                // Discard a short read once on entry to Waiting or Suspended.
+                // Later reads can accumulate the first complete block for START.
+                if std::mem::discriminant(&self.activity) != previous {
+                    capture.mark_discontinuity();
+                }
                 let deadline = [capture.next_read_deadline(), idle]
                     .into_iter()
                     .flatten()
@@ -230,18 +245,7 @@ impl<'a> Output<'a> {
     ) -> Option<StreamConfig> {
         let source_rate_hz = capture.take_source_rate_change()?;
         (self.report)(Event::SourceRateChanged { source_rate_hz });
-        if !inputs.follow_rate {
-            return None;
-        }
-        let target = SampleRate::from_hz(source_rate_hz)?;
-        if target == self.config.sample_rate || !inputs.rates.contains(&target) {
-            return None;
-        }
-        info!(source_rate_hz, "Following source sample rate");
-        Some(StreamConfig {
-            sample_rate: target,
-            ..self.config
-        })
+        inputs.follow_source(self.config, source_rate_hz)
     }
 
     fn apply_controls(&mut self, inputs: &StreamInputs<'_>) -> Option<StreamConfig> {
@@ -369,8 +373,8 @@ impl<'a> Output<'a> {
             ..
         } = packet;
         // Close the previous second before this packet can change the ABR target.
-        if let Some(live) = &mut self.live
-            && let Some(sample) = live.trends.record(
+        if let Some(trends) = &mut self.trends
+            && let Some(sample) = trends.record(
                 completed,
                 completed - started,
                 payload_bytes,
@@ -396,8 +400,8 @@ impl<'a> Output<'a> {
     }
 
     fn flush_trends(&mut self) {
-        if let Some(live) = &mut self.live
-            && let Some(sample) = live.trends.finish(self.encoder.target_kbps())
+        if let Some(trends) = &mut self.trends
+            && let Some(sample) = trends.finish(self.encoder.target_kbps())
         {
             (self.report)(Event::TrendSample(sample));
         }
@@ -405,19 +409,18 @@ impl<'a> Output<'a> {
 
     fn wait_for_audio(&mut self, input: Input, now: Instant) {
         self.activity = Activity::waiting(now);
-        self.silence_meter();
+        self.discontinuity();
         (self.report)(Event::WaitingForAudio(input));
     }
 
     fn mark_suspended(&mut self) {
-        if !matches!(self.activity, Activity::Suspended) {
-            self.activity = Activity::Suspended;
-            self.silence_meter();
-            (self.report)(Event::Suspended);
-        }
+        self.activity = Activity::Suspended;
+        self.discontinuity();
+        (self.report)(Event::Suspended);
     }
 
-    fn silence_meter(&mut self) {
+    fn discontinuity(&mut self) {
+        self.encoder.discontinuity();
         self.dsp.discontinuity();
         if let Some(meter) = &mut self.meter {
             meter.reset();
@@ -560,6 +563,63 @@ mod tests {
                 assert!(level.left_rms_db > FLOOR_DB && level.right_rms_db > FLOOR_DB);
                 assert!(level.spectrum_db.iter().any(|&db| f32::from(db) > FLOOR_DB));
             }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn resume_discards_pending_audio_and_preserves_rtp_and_abr() -> io::Result<()> {
+        fn packet(encoder: &mut StreamEncoder, level: f32) -> io::Result<(Vec<u8>, u32)> {
+            loop {
+                if let Some(packet) = encoder.packet(&mut [level; SAMPLES_PER_BLOCK])? {
+                    return Ok((packet.bytes.to_vec(), packet.samples));
+                }
+            }
+        }
+
+        for rate in [SampleRate::Hz48000, SampleRate::Hz96000] {
+            let config = StreamConfig {
+                sample_rate: rate,
+                ..StreamConfig::default()
+            };
+            let encoder =
+                |mode| StreamEncoder::new(895, rate, config.channel_mode, config.bit_depth, mode);
+            let mut report = |_| {};
+            let mut output = Output::new(
+                config,
+                encoder(BitrateMode::Auto)?,
+                &mut report,
+                Duration::ZERO,
+                false,
+                None,
+            );
+            let (_, samples) = packet(&mut output.encoder, 0.75)?;
+            let now = Instant::now();
+            output.record_sent(SubmittedPacket {
+                samples,
+                started: now - Duration::from_millis(100),
+                ..sent_packet(now)
+            })?;
+            assert_eq!(output.encoder.target_kbps(), 660);
+            // Leave an encoded frame at 48 kHz or half a PCM frame at 96 kHz.
+            assert!(
+                output
+                    .encoder
+                    .packet(&mut [0.75; SAMPLES_PER_BLOCK])?
+                    .is_none()
+            );
+            output.input_idle_deadline(Input::Tap, now + WAIT_AFTER, || panic!("early suspend"))?;
+            output.input_idle_deadline(
+                Input::Tap,
+                now + WAIT_AFTER + SUSPEND_AFTER_WAIT,
+                || Ok(true),
+            )?;
+
+            let (resumed, _) = packet(&mut output.encoder, 0.0)?;
+            let (silent, _) = packet(&mut encoder(BitrateMode::Fixed(Bitrate::SQ))?, 0.0)?;
+            assert_eq!(&resumed[2..4], &1u16.to_be_bytes());
+            assert_eq!(&resumed[4..8], &samples.to_be_bytes());
+            assert_eq!(&resumed[12..], &silent[12..]);
         }
         Ok(())
     }

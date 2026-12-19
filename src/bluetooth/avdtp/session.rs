@@ -658,24 +658,9 @@ mod tests {
     }
 
     fn streaming() -> State {
-        State {
-            label: 0,
-            endpoint: Some(Endpoint {
-                seid: REMOTE_SEID,
-                config: Configuration {
-                    rate: SampleRate::Hz48000,
-                    channel_mode: ChannelMode::Stereo,
-                    delay_reporting: false,
-                },
-                open: true,
-                streaming: true,
-                suspend_rejected: false,
-            }),
-            release_pending: None,
-            pending_delay_tenths_ms: None,
-            pending_reply: None,
-            packet: vec![0; 64],
-        }
+        let mut state = configured(true, false);
+        state.open_endpoint().streaming = true;
+        state
     }
 
     #[test]

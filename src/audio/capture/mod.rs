@@ -83,8 +83,12 @@ impl SystemAudio {
             Source::Tap(tap) => tap.set_rate(f64::from(rate.hz()))?,
             Source::Hal(hal) => hal.set_rate(rate, sync_hal_rate)?,
         }
-        self.buffer.mark_discontinuity();
+        self.mark_discontinuity();
         Ok(())
+    }
+
+    pub(crate) fn mark_discontinuity(&mut self) {
+        self.buffer.mark_discontinuity();
     }
 
     /// Collect exactly one encoder block without padding short capture reads.

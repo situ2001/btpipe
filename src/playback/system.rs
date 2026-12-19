@@ -1,15 +1,13 @@
 use super::{
     Event, StreamConfig, StreamOptions, VolumeState,
     link::PlaybackLink,
-    pipeline::{LiveTelemetry, Output, StreamInputs},
+    pipeline::{Output, StreamInputs},
     priority::raise_stream_thread_priority,
     remote::RemoteControl,
+    telemetry::StreamTrends,
 };
 use crate::{
-    audio::{
-        capture::{CaptureOptions, Input, SystemAudio},
-        pcm::SampleRate,
-    },
+    audio::capture::{CaptureOptions, Input, SystemAudio},
     bluetooth::{Backend, avdtp::transport_failed},
     stream_wake::{self, StreamWake},
 };
@@ -18,7 +16,7 @@ use std::{
     sync::mpsc::Receiver,
     time::{Duration, Instant},
 };
-use tracing::{info, warn};
+use tracing::warn;
 
 pub(crate) fn stream_system_audio(
     query: &str,
@@ -56,7 +54,6 @@ struct StreamState {
     options: StreamOptions,
     sent: Duration,
     trend_started: Option<Instant>,
-    matched_initial_rate: bool,
 }
 
 fn recover(
@@ -71,7 +68,6 @@ fn recover(
         options,
         sent: Duration::ZERO,
         trend_started: None,
-        matched_initial_rate: false,
     };
     let mut delay = None;
     loop {
@@ -79,9 +75,12 @@ fn recover(
         let reconnecting = delay.is_some();
         let result = attempt(&mut state, &mut |event| {
             match event {
-                // Negotiation begins once the signaling channel is open.
-                Event::Connecting | Event::Negotiating if reconnecting => return,
-                Event::Negotiating | Event::CaptureReady { .. } => delay = Some(INITIAL),
+                Event::Connecting if reconnecting => return,
+                // Opening signaling enables retry. Only resumed capture resets backoff.
+                Event::Negotiating => {
+                    delay.get_or_insert(INITIAL);
+                }
+                Event::CaptureReady { .. } => delay = Some(INITIAL),
                 _ => {}
             }
             report(event);
@@ -178,23 +177,23 @@ fn stream(
                         report(Event::VolumeChanged(VolumeState::Software));
                     }
                 }
-                if follow_rate && !state.matched_initial_rate {
-                    state.matched_initial_rate = true;
-                    if let Some(target) = SampleRate::from_hz(capture.source_rate_hz())
-                        && target != config.sample_rate
-                        && rates.contains(&target)
-                    {
-                        info!(
-                            source_rate_hz = target.hz(),
-                            "Matching initial source sample rate"
-                        );
-                        options.config.sample_rate = target;
-                        return Ok(true);
-                    }
+                let inputs = StreamInputs {
+                    input,
+                    controls,
+                    remote: remote.as_ref().map(|(_, receiver)| receiver),
+                    rates: &rates,
+                    modes: &modes,
+                    follow_rate,
+                };
+                if starting_capture
+                    && let Some(next) = inputs.follow_source(config, capture.source_rate_hz())
+                {
+                    options.config = next;
+                    return Ok(true);
                 }
-                let telemetry = options.telemetry.then(|| {
+                let trends = options.telemetry.then(|| {
                     let started = *state.trend_started.get_or_insert_with(Instant::now);
-                    LiveTelemetry::new(started, config.sample_rate)
+                    StreamTrends::new(started, config.sample_rate)
                 });
                 report(Event::CaptureReady {
                     input,
@@ -207,22 +206,9 @@ fn stream(
                     report,
                     state.sent,
                     options.telemetry,
-                    telemetry,
+                    trends,
                 );
-                let result = output.run(
-                    media,
-                    capture,
-                    delay,
-                    wake,
-                    &StreamInputs {
-                        input,
-                        controls,
-                        remote: remote.as_ref().map(|(_, receiver)| receiver),
-                        rates: &rates,
-                        modes: &modes,
-                        follow_rate,
-                    },
-                );
+                let result = output.run(media, capture, delay, wake, &inputs);
                 // Keep accepted live edits even if the next send or CLOSE fails.
                 state.sent = output.sent_duration();
                 options.config = output.config();
@@ -245,6 +231,7 @@ mod tests {
     use crate::audio::{
         dsp::CrossfeedMode,
         encoder::ldac::{BitDepth, Bitrate, BitrateMode, ChannelMode},
+        pcm::SampleRate,
     };
     use std::io::ErrorKind;
 
@@ -334,6 +321,17 @@ mod tests {
             },
         )?;
         assert_eq!(waits, [1, 2, 4, 8, 8, 1]);
+        assert!(matches!(
+            events.as_slice(),
+            [
+                Event::Connecting,
+                Event::Negotiating,
+                Event::Reconnecting { .. },
+                Event::Reconnecting { .. },
+                Event::Negotiating,
+                ..
+            ]
+        ));
         assert_eq!(
             events
                 .iter()
@@ -343,6 +341,32 @@ mod tests {
         );
         assert!(matches!(events.last(), Some(Event::Closed { sent }) if sent.as_secs() == 12));
         Ok(())
+    }
+
+    #[test]
+    fn a_reopened_capture_follows_the_new_rate_and_keeps_live_settings() {
+        let (_, controls) = std::sync::mpsc::channel();
+        let inputs = StreamInputs {
+            input: Input::Tap,
+            controls: &controls,
+            remote: None,
+            rates: &SampleRate::OPTIONS,
+            modes: &ChannelMode::OPTIONS,
+            follow_rate: true,
+        };
+        let config = StreamConfig {
+            bitrate: BitrateMode::AutoMax(Bitrate::SQ),
+            crossfeed: CrossfeedMode::Bs2b,
+            ..StreamConfig::default()
+        };
+        assert_eq!(inputs.follow_source(config, 48000), None);
+        assert_eq!(
+            inputs.follow_source(config, 96000),
+            Some(StreamConfig {
+                sample_rate: SampleRate::Hz96000,
+                ..config
+            })
+        );
     }
 
     #[test]
