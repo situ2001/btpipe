@@ -48,8 +48,6 @@ fn bitrates() -> impl Iterator<Item = BitrateMode> {
         BitrateMode::AutoMax(Bitrate::MQ),
         BitrateMode::AutoMax(Bitrate::SQ),
         BitrateMode::Auto,
-        BitrateMode::AutoMin(Bitrate::Q0),
-        BitrateMode::AutoMin(Bitrate::SQ),
     ]
     .into_iter()
     .chain(Bitrate::presets().rev().map(BitrateMode::Fixed))

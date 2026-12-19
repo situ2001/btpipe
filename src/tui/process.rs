@@ -70,9 +70,6 @@ impl Worker {
             });
             let bitrate = match options.stream.bitrate {
                 BitrateMode::Auto => "auto".to_owned(),
-                BitrateMode::AutoMin(floor) => {
-                    format!("auto:{}", floor.kbps_at(options.stream.sample_rate))
-                }
                 BitrateMode::AutoMax(ceiling) => {
                     format!("auto-max:{}", ceiling.kbps_at(options.stream.sample_rate))
                 }

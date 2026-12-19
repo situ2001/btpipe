@@ -98,7 +98,7 @@ pub struct Bitrate {
 impl Bitrate {
     pub const HQ: Self = Self::preset(990, 0);
     pub const SQ: Self = Self::preset(660, 1);
-    pub const Q0: Self = Self::preset(492, 3);
+    pub(super) const Q0: Self = Self::preset(492, 3);
     pub const MQ: Self = Self::preset(330, 2);
     pub const DEFAULT: Self = Self::SQ;
 

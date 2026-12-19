@@ -127,29 +127,39 @@ fn render_bitrate_track(
     at_hq: bool,
     value_width: usize,
 ) {
-    let pill = format!(" {label} ");
-    let mut text_width = pill.chars().count();
-    let pill_span = if at_hq {
-        Span::raw(pill).fg(Color::White).bg(HQ_PURPLE).bold()
+    let mut text_width = if at_hq {
+        let pill = format!(" {label} ");
+        let width = pill.chars().count();
+        spans.push(Span::raw(pill).fg(Color::White).bg(HQ_PURPLE).bold());
+        width
     } else {
-        Span::raw(pill).fg(Color::Black).bg(Color::Yellow).bold()
+        let display = if label.len() < 9 && live_suffix.is_none() {
+            format!("{label:<9}")
+        } else {
+            label.to_owned()
+        };
+        let width = display.chars().count();
+        let span = Span::raw(display).bold();
+        spans.push(if focused { span.fg(ACCENT) } else { span });
+        width
     };
-    spans.push(pill_span);
     if let Some(suffix) = live_suffix {
         text_width += suffix.chars().count();
-        let suffix_color = if at_hq {
-            HQ_PURPLE_LIGHT
+        let span = Span::raw(suffix.to_owned()).bold();
+        spans.push(if at_hq {
+            span.fg(HQ_PURPLE_LIGHT)
+        } else if focused {
+            span.fg(ACCENT)
         } else {
-            Color::Yellow
-        };
-        spans.push(Span::raw(suffix.to_owned()).fg(suffix_color).bold());
+            span
+        });
     }
     let track_width = value_width.saturating_sub(text_width + 1).min(18);
     if track_width >= 4 {
         let active_color = if at_hq {
             HQ_PURPLE_LIGHT
         } else if focused {
-            Color::Yellow
+            ACCENT
         } else {
             Color::Gray
         };
@@ -184,20 +194,20 @@ mod tests {
     }
 
     #[test]
-    fn bitrate_pill_is_purple_at_hq_and_yellow_otherwise() {
+    fn bitrate_pill_is_purple_only_at_hq_and_uncolored_otherwise() {
         let hq = bitrate_row(BitrateMode::Auto, None);
         assert_eq!(hq.spans[2].content, " Auto ≤ 990 ");
         assert_eq!(hq.spans[2].style.bg, Some(HQ_PURPLE));
 
         let stepped_down = bitrate_row(BitrateMode::Auto, Some(660));
-        assert_eq!(stepped_down.spans[2].style.bg, Some(Color::Yellow));
+        assert_eq!(stepped_down.spans[2].style.bg, None);
 
         let sq = bitrate_row(BitrateMode::AutoMax(Bitrate::SQ), None);
-        assert_eq!(sq.spans[2].content, " Auto ≤ 660 ");
-        assert_eq!(sq.spans[2].style.bg, Some(Color::Yellow));
+        assert_eq!(sq.spans[2].content, "Auto ≤ 660");
+        assert_eq!(sq.spans[2].style.bg, None);
 
         let mq = bitrate_row(BitrateMode::AutoMax(Bitrate::MQ), None);
-        assert_eq!(mq.spans[2].content, " Auto ≤ 330 ");
-        assert_eq!(mq.spans[2].style.bg, Some(Color::Yellow));
+        assert_eq!(mq.spans[2].content, "Auto ≤ 330");
+        assert_eq!(mq.spans[2].style.bg, None);
     }
 }

@@ -62,8 +62,8 @@ enum Command {
         /// PCM format at the LDAC encoder input
         #[arg(long, value_enum, default_value = "float32")]
         bit_depth: BitDepth,
-        /// Fixed LDAC bitrate in kbps, auto, auto:<min-kbps>, or auto-max:<max-kbps>
-        #[arg(long, value_name = "kbps|auto[:min]|auto-max:<max>", default_value = "auto")]
+        /// Fixed LDAC bitrate in kbps, auto, or auto-max:<max-kbps>
+        #[arg(long, value_name = "kbps|auto|auto-max:<max>", default_value = "auto")]
         bitrate: BitrateArg,
         /// LDAC channel mode
         #[arg(long, value_enum, default_value = "stereo")]
@@ -209,7 +209,6 @@ fn bitrate_choices(rate: SampleRate) -> String {
 #[derive(Clone, Copy)]
 enum BitrateArg {
     Auto,
-    AutoMin(u32),
     AutoMax(u32),
     Fixed(u32),
 }
@@ -220,14 +219,6 @@ impl FromStr for BitrateArg {
     fn from_str(value: &str) -> Result<Self, Self::Err> {
         if value == "auto" {
             return Ok(Self::Auto);
-        }
-        if let Some(floor) = value.strip_prefix("auto:")
-            && let Ok(kbps) = floor.parse()
-            && SampleRate::OPTIONS
-                .into_iter()
-                .any(|rate| Self::AutoMin(kbps).for_rate(rate).is_ok())
-        {
-            return Ok(Self::AutoMin(kbps));
         }
         if let Some(ceiling) = value.strip_prefix("auto-max:")
             && let Ok(kbps) = ceiling.parse()
@@ -252,18 +243,6 @@ impl BitrateArg {
     fn for_rate(self, rate: SampleRate) -> Result<BitrateMode, String> {
         match self {
             Self::Auto => Ok(BitrateMode::Auto),
-            Self::AutoMin(kbps) => [Bitrate::Q0, Bitrate::SQ]
-                .into_iter()
-                .find(|bitrate| bitrate.kbps_at(rate) == kbps)
-                .map(BitrateMode::AutoMin)
-                .ok_or_else(|| {
-                    format!(
-                        "unsupported ABR floor {kbps} kbps at {} Hz; choose {} or {}",
-                        rate.hz(),
-                        Bitrate::Q0.kbps_at(rate),
-                        Bitrate::SQ.kbps_at(rate)
-                    )
-                }),
             Self::AutoMax(kbps) => [Bitrate::MQ, Bitrate::SQ, Bitrate::HQ]
                 .into_iter()
                 .find(|bitrate| bitrate.kbps_at(rate) == kbps)
@@ -311,10 +290,6 @@ fn print_event(event: Event, waiting: &mut bool) {
         }) => {
             let rate = match config.bitrate {
                 BitrateMode::Auto => format!("auto (starting at {target_kbps} kbps)"),
-                BitrateMode::AutoMin(floor) => format!(
-                    "auto >= {} kbps (starting at {target_kbps} kbps)",
-                    floor.kbps_at(config.sample_rate)
-                ),
                 BitrateMode::AutoMax(ceiling) => format!(
                     "auto <= {} kbps (starting at {target_kbps} kbps)",
                     ceiling.kbps_at(config.sample_rate)

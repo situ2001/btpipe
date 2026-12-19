@@ -8,17 +8,16 @@ pub(crate) enum BitrateMode {
     Fixed(Bitrate),
     #[default]
     Auto,
-    AutoMin(Bitrate),
     AutoMax(Bitrate),
 }
 
 impl BitrateMode {
     pub(crate) fn is_auto(self) -> bool {
-        matches!(self, Self::Auto | Self::AutoMin(_) | Self::AutoMax(_))
+        matches!(self, Self::Auto | Self::AutoMax(_))
     }
 
     pub(crate) fn is_turbo(self) -> bool {
-        matches!(self, Self::Auto | Self::AutoMin(_))
+        matches!(self, Self::Auto)
             || matches!(self, Self::AutoMax(ceiling) if ceiling == Bitrate::HQ)
     }
 
@@ -26,7 +25,6 @@ impl BitrateMode {
         match self {
             Self::Auto => format!("Auto ≤ {}", Bitrate::HQ.kbps_at(rate)),
             Self::AutoMax(ceiling) => format!("Auto ≤ {}", ceiling.kbps_at(rate)),
-            Self::AutoMin(floor) => format!("Auto ≥ {}", floor.kbps_at(rate)),
             Self::Fixed(bitrate) => format!("{} kbps", bitrate.kbps_at(rate)),
         }
     }
@@ -34,9 +32,8 @@ impl BitrateMode {
     fn start(self) -> (Bitrate, Option<Abr>) {
         match self {
             Self::Fixed(bitrate) => (bitrate, None),
-            Self::Auto => (Bitrate::HQ, Some(Abr::new(None, Bitrate::HQ))),
-            Self::AutoMin(floor) => (Bitrate::HQ, Some(Abr::new(Some(floor), Bitrate::HQ))),
-            Self::AutoMax(ceiling) => (ceiling, Some(Abr::new(None, ceiling))),
+            Self::Auto => (Bitrate::HQ, Some(Abr::new(Bitrate::HQ))),
+            Self::AutoMax(ceiling) => (ceiling, Some(Abr::new(ceiling))),
         }
     }
 }
@@ -149,9 +146,9 @@ mod tests {
     }
 
     #[test]
-    fn switching_auto_floor_and_fixed_bitrate_preserves_rtp() {
+    fn switching_auto_ceiling_and_fixed_bitrate_preserves_rtp() {
         let fixed = Bitrate::Q0;
-        let floor = Bitrate::SQ;
+        let ceiling = Bitrate::SQ;
         let mut stream = StreamEncoder::new(
             895,
             SampleRate::default(),
@@ -166,7 +163,7 @@ mod tests {
 
         for (depth, mode, bitrate) in [
             (BitDepth::Float32, BitrateMode::Auto, Bitrate::HQ),
-            (BitDepth::S24, BitrateMode::AutoMin(floor), Bitrate::HQ),
+            (BitDepth::S24, BitrateMode::AutoMax(ceiling), ceiling),
             (BitDepth::S24, BitrateMode::Fixed(fixed), fixed),
             (BitDepth::S24, BitrateMode::Auto, Bitrate::HQ),
         ] {

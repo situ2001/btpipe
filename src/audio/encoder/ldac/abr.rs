@@ -12,7 +12,6 @@ const RECOVERY_TIME: Duration = Duration::from_secs(2);
 const STEP_TIME: Duration = Duration::from_millis(600);
 
 pub(super) struct Abr {
-    floor: Bitrate,
     ceiling: Bitrate,
     last_completed: Option<Instant>,
     lag: Duration,
@@ -27,9 +26,8 @@ struct Window {
 }
 
 impl Abr {
-    pub(super) fn new(min_bitrate: Option<Bitrate>, max_bitrate: Bitrate) -> Self {
+    pub(super) fn new(max_bitrate: Bitrate) -> Self {
         Self {
-            floor: min_bitrate.unwrap_or(Bitrate::MQ),
             ceiling: max_bitrate,
             last_completed: None,
             lag: Duration::ZERO,
@@ -91,7 +89,7 @@ impl Abr {
             self.lag = Duration::ZERO;
             self.healthy = Duration::ZERO;
             return Bitrate::presets().find(|preset| {
-                preset.kbps() < current.kbps() && preset.kbps() >= self.floor.kbps()
+                preset.kbps() < current.kbps() && preset.kbps() >= Bitrate::MQ.kbps()
             });
         }
 
@@ -240,22 +238,6 @@ mod tests {
         assert!(changes.is_empty());
         assert_eq!(link.payload_kbps, 660);
         assert_eq!(link.play(2500, occasional_jitter()), [990]);
-    }
-
-    #[test]
-    fn auto_min_respects_the_floor_and_recovers_even_below_mq() {
-        for floor in [990, 660, 492, 282] {
-            let preset = Bitrate::from_kbps(floor).unwrap();
-            let mut link = Link::new(BitrateMode::AutoMin(preset));
-            let changes = link.play(1000, |_| Duration::from_millis(70));
-            assert!(changes.iter().all(|&kbps| kbps >= floor));
-            assert_eq!(link.stream.target_kbps(), floor);
-            assert_eq!(link.payload_kbps, floor);
-            let recovery = link.play(5000, |_| READY);
-            assert!(recovery.iter().all(|&kbps| kbps > floor));
-            assert_eq!(link.stream.target_kbps(), 990);
-            assert_eq!(link.payload_kbps, 990);
-        }
     }
 
     #[test]
