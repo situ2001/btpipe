@@ -1,3 +1,4 @@
+mod instance;
 mod logging;
 
 use crate::{
@@ -99,9 +100,34 @@ struct BluetoothArgs {
     takeover: bool,
 }
 
+impl Cli {
+    fn instance_label(&self) -> Option<&'static str> {
+        if self.tui_events {
+            return None;
+        }
+        match &self.command {
+            None | Some(Command::Tui) => Some("tui"),
+            Some(Command::Stream { .. }) => Some("stream"),
+            Some(Command::Test { .. }) => Some("test"),
+            Some(Command::Probe { .. }) => Some("probe"),
+            Some(Command::ClassicChannel { .. } | Command::List) => None,
+        }
+    }
+}
+
 pub(crate) fn run() -> ExitCode {
-    let cli = Cli::parse();
-    let result = match cli.command.unwrap_or(Command::Tui) {
+    match dispatch(Cli::parse()) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("btpipe: {error}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn dispatch(cli: Cli) -> io::Result<()> {
+    let _instance = cli.instance_label().map(instance::acquire).transpose()?;
+    match cli.command.unwrap_or(Command::Tui) {
         Command::Tui => tui::run(),
         command => {
             let logs = logging::Logs::start();
@@ -115,13 +141,6 @@ pub(crate) fn run() -> ExitCode {
             };
             logs.finish();
             result
-        }
-    };
-    match result {
-        Ok(()) => ExitCode::SUCCESS,
-        Err(error) => {
-            eprintln!("btpipe: {error}");
-            ExitCode::FAILURE
         }
     }
 }
@@ -362,6 +381,25 @@ fn print_probe(device: &str, sinks: &[bluetooth::avdtp::Sink]) {
 mod cli_tests {
     use super::*;
     use clap::error::ErrorKind;
+
+    #[test]
+    fn only_standalone_session_commands_lock_the_instance() -> Result<(), clap::Error> {
+        for (args, label) in [
+            ("btpipe", Some("tui")),
+            ("btpipe tui", Some("tui")),
+            ("btpipe stream Headset", Some("stream")),
+            ("btpipe test Headset", Some("test")),
+            ("btpipe probe Headset", Some("probe")),
+            ("btpipe classic-channel 00:11:22:33:44:55 25", None),
+            ("btpipe list", None),
+        ] {
+            let cli = Cli::try_parse_from(args.split_whitespace())?;
+            assert_eq!(cli.instance_label(), label, "{args}");
+            let worker = Cli::try_parse_from(args.split_whitespace().chain(["--tui-events"]))?;
+            assert_eq!(worker.instance_label(), None, "{args} --tui-events");
+        }
+        Ok(())
+    }
 
     #[test]
     fn tui_worker_reuses_stream_arguments() {
