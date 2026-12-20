@@ -1,5 +1,5 @@
 mod devices;
-mod hal;
+mod dialog;
 mod menu;
 mod playback;
 mod settings;
@@ -69,7 +69,7 @@ pub(super) fn render(frame: &mut Frame, app: &mut App, registry: &Registry<Conte
 
     frame.render_widget(Paragraph::new(footer_lines), footer);
     if let Some(dialog) = &app.dialog {
-        hal::render(frame, body, dialog);
+        dialog::render(frame, body, dialog);
     } else if let Some(menu) = app.menu() {
         menu::render(frame, body, menu);
     }
@@ -99,6 +99,12 @@ fn render_header(frame: &mut Frame, area: Rect, app: &App, context: Context) {
             spans.extend([
                 Span::raw(" · ").dark_gray(),
                 Span::raw("Takeover").fg(ACCENT),
+            ]);
+        }
+        if options.pause_awdl {
+            spans.extend([
+                Span::raw(" · ").dark_gray(),
+                Span::raw("Pause AWDL").fg(ACCENT),
             ]);
         }
         frame.render_widget(Line::from(spans).centered(), summary);

@@ -194,6 +194,9 @@ impl App {
                     self.active = None;
                     self.settings_editor = None;
                     self.devices.refresh_now();
+                    if matches!(self.focus, Focus::Menu(_)) {
+                        self.refresh_helper_statuses();
+                    }
                     return;
                 }
                 Ok(None) => return,

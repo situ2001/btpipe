@@ -1,5 +1,5 @@
 use super::{
-    Event, StreamConfig,
+    Event, OutputOptions, StreamConfig,
     lifecycle::Lifecycle,
     link::PlaybackLink,
     pipeline::{Output, time_for_samples},
@@ -20,17 +20,17 @@ use std::{
 pub(crate) fn play_test_tone(
     query: &str,
     takeover: bool,
-    metering: bool,
+    options: OutputOptions,
     report: &mut dyn FnMut(Event),
 ) -> io::Result<()> {
     let wake = stream_wake::watch_stop()?;
-    play(query, takeover, metering, report, &wake).or_else(super::finish_on_stop)
+    play(query, takeover, options, report, &wake).or_else(super::finish_on_stop)
 }
 
 fn play(
     query: &str,
     takeover: bool,
-    metering: bool,
+    options: OutputOptions,
     report: &mut dyn FnMut(Event),
     wake: &StreamWake,
 ) -> io::Result<()> {
@@ -55,7 +55,7 @@ fn play(
             encoder,
             report,
             Duration::ZERO,
-            metering,
+            options,
             None,
             &mut lifecycle,
         );

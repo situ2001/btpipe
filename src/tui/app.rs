@@ -1,9 +1,11 @@
+mod awdl_dialog;
 mod configuration;
+mod dialog;
 mod hal_dialog;
 mod meter;
 mod operation;
 
-pub(super) use hal_dialog::{HalChoice, HalDialog, HalFeedback};
+pub(super) use dialog::{Choice, Dialog, Feedback, Setup};
 pub(super) use meter::MeterState;
 pub(super) use operation::{Active, Phase};
 
@@ -18,6 +20,7 @@ use super::{
 };
 use crate::{
     audio::capture::Input,
+    awdl,
     bluetooth::{Device, avdtp::Sink},
     playback::StreamConfig,
 };
@@ -32,7 +35,7 @@ pub(super) struct App {
     pub(super) trends: Trends,
     pub(super) last_takeover: Option<String>,
     pub(super) active: Option<Active>,
-    pub(super) dialog: Option<HalDialog>,
+    pub(super) dialog: Option<Dialog>,
     pub(super) settings_editor: Option<SettingsEditor>,
     pub(super) notice: Option<&'static str>,
     pub(super) last_error: Option<String>,
@@ -43,6 +46,7 @@ pub(super) struct App {
     preferences: Preferences,
     probes: HashMap<String, Vec<Sink>>,
     hal_status: Option<HalStatus>,
+    awdl_status: Option<awdl::Status>,
 }
 
 #[derive(Clone, Copy)]
@@ -69,6 +73,7 @@ struct Settings {
     follow_rate: bool,
     auto_output: bool,
     reconnect: bool,
+    pause_awdl: bool,
     takeover: bool,
 }
 
@@ -89,6 +94,7 @@ impl App {
                 follow_rate,
                 auto_output,
                 reconnect: preferences.auto_reconnect(),
+                pause_awdl: preferences.pause_awdl(),
                 takeover: true,
             },
             device_profiles,
@@ -102,12 +108,13 @@ impl App {
             preferences,
             probes: HashMap::new(),
             hal_status: None,
+            awdl_status: None,
         })
     }
 
     pub(super) fn tick(&mut self) {
         self.poll_playback();
-        self.poll_hal_change();
+        self.poll_dialog();
         if self.quitting() {
             return;
         }
@@ -134,6 +141,7 @@ impl App {
             follow_rate: self.settings.follow_rate,
             auto_output: self.settings.auto_output,
             reconnect: self.settings.reconnect,
+            pause_awdl: self.settings.pause_awdl,
         }
     }
 
@@ -147,7 +155,7 @@ impl App {
         };
         // A live worker is killed and reaped on drop after its grace period.
         (self.active.is_none() || Instant::now() >= deadline)
-            && !self.dialog.as_ref().is_some_and(HalDialog::applying)
+            && !self.dialog.as_ref().is_some_and(Dialog::applying)
     }
 
     pub(super) fn probe_result(&self) -> Option<&[Sink]> {
@@ -165,11 +173,11 @@ impl App {
     pub(super) fn key_context(&self) -> Context {
         if let Some(dialog) = &self.dialog {
             return if dialog.applying() {
-                Context::ApplyingHal
+                Context::Applying
             } else if dialog.choices.len() > 1 {
-                Context::HalDialogChoices
+                Context::DialogChoices
             } else {
-                Context::HalDialog
+                Context::Dialog
             };
         }
         if self.settings_editor.is_some() {
@@ -210,6 +218,11 @@ impl App {
             Focus::Menu(action) => Some(self.menu_for(action)),
             _ => None,
         }
+    }
+
+    fn refresh_helper_statuses(&mut self) {
+        self.hal_status = hal::status().ok();
+        self.awdl_status = awdl::status().ok();
     }
 
     fn menu_for(&self, action: Action) -> Menu {
@@ -282,6 +295,20 @@ impl App {
                     action: Action::ToggleTakeover,
                 },
                 MenuItem {
+                    label: "Pause AWDL",
+                    value: Some(if self.settings.pause_awdl {
+                        "On"
+                    } else {
+                        "Off"
+                    }),
+                    action: Action::TogglePauseAwdl,
+                },
+                MenuItem {
+                    label: "AWDL helper",
+                    value: self.awdl_status.map(awdl_dialog::menu_label),
+                    action: Action::ManageAwdl,
+                },
+                MenuItem {
                     label: "HAL driver",
                     value: self.hal_status.map(HalStatus::menu_label),
                     action: Action::ManageHal,
@@ -325,7 +352,7 @@ impl App {
             Action::StopStream => self.stop_stream(),
             Action::OpenMenu => {
                 if self.active.is_none() {
-                    self.hal_status = hal::status().ok();
+                    self.refresh_helper_statuses();
                 }
                 let menu = self.menu_for(Action::OpenSettings);
                 self.focus = Focus::Menu(menu.items[menu.selected].action);
@@ -351,15 +378,15 @@ impl App {
                         | Action::ToggleAutoReconnect
                         | Action::ToggleFollowRate
                         | Action::ToggleTakeover
+                        | Action::TogglePauseAwdl
                         | Action::SwitchInput
                 );
-                if keep_open {
-                    self.perform(chosen);
-                    self.focus = Focus::Menu(chosen);
+                self.focus = if keep_open {
+                    Focus::Menu(chosen)
                 } else {
-                    self.focus = Focus::Devices;
-                    self.perform(chosen);
-                }
+                    Focus::Devices
+                };
+                self.perform(chosen);
             }
             Action::Probe => self.start(Operation::Probe),
             Action::TestTone => self.start(Operation::Test),
@@ -381,6 +408,8 @@ impl App {
             Action::ToggleTakeover => {
                 self.settings.takeover = !self.settings.takeover;
             }
+            Action::TogglePauseAwdl => self.toggle_pause_awdl(),
+            Action::ManageAwdl => self.open_awdl_manager(false),
             Action::SwitchInput => {
                 self.settings.input = match self.settings.input {
                     Input::Hal => Input::Tap,
@@ -399,13 +428,13 @@ impl App {
                 self.settings_editor = None;
                 self.focus = Focus::Devices;
             }
-            Action::MoveHalChoice(direction) => {
+            Action::MoveChoice(direction) => {
                 if let Some(dialog) = &mut self.dialog {
                     dialog.move_selection(direction);
                 }
             }
-            Action::ConfirmHal => self.confirm_hal_choice(),
-            Action::CloseHal => self.dialog = None,
+            Action::ConfirmChoice => self.confirm_choice(),
+            Action::CloseDialog => self.dialog = None,
         }
     }
 

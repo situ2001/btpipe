@@ -8,8 +8,9 @@ use crate::{
         encoder::ldac::{BitDepth, Bitrate, BitrateMode, ChannelMode},
         pcm::SampleRate,
     },
+    awdl,
     bluetooth::{self, avdtp::Session},
-    playback::{self, StreamConfig, StreamOptions},
+    playback::{self, OutputOptions, StreamConfig, StreamOptions},
     tui::{
         self,
         protocol::{self, Event},
@@ -33,6 +34,8 @@ struct Cli {
 #[derive(Subcommand)]
 enum Command {
     #[command(hide = true)]
+    AwdlDaemon,
+    #[command(hide = true)]
     ClassicChannel {
         address: String,
         psm: u16,
@@ -54,6 +57,9 @@ enum Command {
     Test {
         #[command(flatten)]
         bluetooth: BluetoothArgs,
+        /// Pause AWDL and NAN during playback (requires the AWDL helper)
+        #[arg(long)]
+        pause_awdl: bool,
         /// Paired headset name or Bluetooth address
         headset: String,
     },
@@ -88,6 +94,9 @@ enum Command {
         /// Reconnect automatically if the Bluetooth link drops
         #[arg(long)]
         reconnect: bool,
+        /// Pause AWDL and NAN during playback (requires the AWDL helper)
+        #[arg(long)]
+        pause_awdl: bool,
         /// Paired headset name or Bluetooth address
         headset: String,
     },
@@ -110,7 +119,7 @@ impl Cli {
             Some(Command::Stream { .. }) => Some("stream"),
             Some(Command::Test { .. }) => Some("test"),
             Some(Command::Probe { .. }) => Some("probe"),
-            Some(Command::ClassicChannel { .. } | Command::List) => None,
+            Some(Command::AwdlDaemon | Command::ClassicChannel { .. } | Command::List) => None,
         }
     }
 }
@@ -147,6 +156,7 @@ fn dispatch(cli: Cli) -> io::Result<()> {
 
 fn execute(command: Command, tui_worker: bool, report: &mut dyn FnMut(Event)) -> io::Result<()> {
     match command {
+        Command::AwdlDaemon => awdl::run_daemon()?,
         Command::ClassicChannel {
             address,
             psm,
@@ -170,10 +180,20 @@ fn execute(command: Command, tui_worker: bool, report: &mut dyn FnMut(Event)) ->
                 sinks,
             });
         }
-        Command::Test { bluetooth, headset } => {
-            playback::play_test_tone(&headset, bluetooth.takeover, tui_worker, &mut |event| {
-                report(Event::Playback(event));
-            })?;
+        Command::Test {
+            bluetooth,
+            pause_awdl,
+            headset,
+        } => {
+            playback::play_test_tone(
+                &headset,
+                bluetooth.takeover,
+                OutputOptions {
+                    telemetry: tui_worker,
+                    pause_awdl,
+                },
+                &mut |event| report(Event::Playback(event)),
+            )?;
         }
         Command::Stream {
             bluetooth,
@@ -186,6 +206,7 @@ fn execute(command: Command, tui_worker: bool, report: &mut dyn FnMut(Event)) ->
             follow_rate,
             auto_output,
             reconnect,
+            pause_awdl,
             headset,
         } => {
             let bitrate = bitrate.for_rate(sample_rate).map_err(io::Error::other)?;
@@ -204,7 +225,10 @@ fn execute(command: Command, tui_worker: bool, report: &mut dyn FnMut(Event)) ->
                     follow_rate,
                     auto_output,
                     reconnect,
-                    telemetry: tui_worker,
+                    output: OutputOptions {
+                        telemetry: tui_worker,
+                        pause_awdl,
+                    },
                 },
                 &protocol::controls(tui_worker)?,
                 &mut |event| report(Event::Playback(event)),
@@ -390,6 +414,7 @@ mod cli_tests {
             ("btpipe stream Headset", Some("stream")),
             ("btpipe test Headset", Some("test")),
             ("btpipe probe Headset", Some("probe")),
+            ("btpipe awdl-daemon", None),
             ("btpipe classic-channel 00:11:22:33:44:55 25", None),
             ("btpipe list", None),
         ] {
@@ -426,7 +451,12 @@ mod cli_tests {
     #[test]
     fn test_tone_accepts_a_paired_headset_and_bluetooth_flags() {
         let cli = Cli::try_parse_from(["btpipe", "test", "--takeover", "Headset"]).unwrap();
-        let Some(Command::Test { bluetooth, headset }) = cli.command else {
+        let Some(Command::Test {
+            bluetooth,
+            headset,
+            pause_awdl: false,
+        }) = cli.command
+        else {
             panic!("expected the headset test command");
         };
         assert_eq!(headset, "Headset");
@@ -441,6 +471,7 @@ mod cli_tests {
             input: Input::Hal,
             bitrate: BitrateArg::Auto,
             reconnect: false,
+            pause_awdl: false,
             headset,
             ..
         }) = cli.command
@@ -449,6 +480,26 @@ mod cli_tests {
         };
         assert!(!bluetooth.takeover);
         assert_eq!(headset, "Your headset");
+    }
+
+    #[test]
+    fn awdl_suppression_is_opt_in_for_streams_and_test_tones() -> Result<(), clap::Error> {
+        for command in ["stream", "test"] {
+            let cli = Cli::try_parse_from(["btpipe", command, "--pause-awdl", "Headset"])?;
+            assert!(matches!(
+                cli.command,
+                Some(
+                    Command::Test {
+                        pause_awdl: true,
+                        ..
+                    } | Command::Stream {
+                        pause_awdl: true,
+                        ..
+                    }
+                )
+            ));
+        }
+        Ok(())
     }
 
     #[test]

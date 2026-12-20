@@ -31,6 +31,7 @@ pub(super) struct Options {
     pub(super) follow_rate: bool,
     pub(super) auto_output: bool,
     pub(super) reconnect: bool,
+    pub(super) pause_awdl: bool,
 }
 
 pub(super) enum Update {
@@ -57,6 +58,9 @@ impl Worker {
         });
         if options.takeover {
             command.arg("--takeover");
+        }
+        if options.pause_awdl && matches!(operation, Operation::Stream | Operation::Test) {
+            command.arg("--pause-awdl");
         }
         if operation == Operation::Stream {
             command.arg("--input").arg(match options.input {

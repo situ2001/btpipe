@@ -12,12 +12,17 @@ const DEVICE_PROFILES: &str = "deviceProfiles";
 const FOLLOW_SOURCE_RATE: &str = "followSourceRate";
 const AUTO_RECONNECT: &str = "autoReconnect";
 const AUTO_OUTPUT_ROUTE: &str = "autoOutputRoute";
+const PAUSE_AWDL: &str = "pauseAWDL";
 
 pub(super) struct Preferences(objc2::rc::Retained<NSUserDefaults>);
 
 impl Preferences {
     pub(super) fn open() -> io::Result<Self> {
-        NSUserDefaults::initWithSuiteName(NSUserDefaults::alloc(), Some(&NSString::from_str(SUITE)))
+        Self::open_suite(&NSString::from_str(SUITE))
+    }
+
+    fn open_suite(suite: &NSString) -> io::Result<Self> {
+        NSUserDefaults::initWithSuiteName(NSUserDefaults::alloc(), Some(suite))
             .map(Self)
             .ok_or_else(|| io::Error::other("could not open btpipe preferences"))
     }
@@ -62,6 +67,15 @@ impl Preferences {
     pub(super) fn set_follow_source_rate(&self, enabled: bool) {
         self.0
             .setBool_forKey(enabled, &NSString::from_str(FOLLOW_SOURCE_RATE));
+    }
+
+    pub(super) fn pause_awdl(&self) -> bool {
+        self.0.boolForKey(&NSString::from_str(PAUSE_AWDL))
+    }
+
+    pub(super) fn set_pause_awdl(&self, enabled: bool) {
+        self.0
+            .setBool_forKey(enabled, &NSString::from_str(PAUSE_AWDL));
     }
 
     pub(super) fn auto_output(&self) -> bool {
@@ -132,6 +146,20 @@ mod tests {
         encoder::ldac::{BitDepth, Bitrate, ChannelMode},
         pcm::SampleRate,
     };
+    use objc2_foundation::NSUUID;
+
+    #[test]
+    fn pause_awdl_defaults_off_and_round_trips() -> io::Result<()> {
+        let suite = NSString::from_str(&format!("{SUITE}.test.{}", NSUUID::UUID().UUIDString()));
+        let preferences = Preferences::open_suite(&suite)?;
+        assert!(!preferences.pause_awdl());
+        preferences.set_pause_awdl(true);
+        assert!(Preferences::open_suite(&suite)?.pause_awdl());
+        preferences.set_pause_awdl(false);
+        assert!(!Preferences::open_suite(&suite)?.pause_awdl());
+        preferences.0.removePersistentDomainForName(&suite);
+        Ok(())
+    }
 
     #[test]
     fn migrates_retired_bitrates_per_device() {

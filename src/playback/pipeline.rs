@@ -1,5 +1,5 @@
 use super::{
-    Event, StreamConfig, VolumeState,
+    Event, OutputOptions, StreamConfig, VolumeState,
     lifecycle::{Idle, Lifecycle},
     telemetry::{LevelMeter, StreamTrends},
 };
@@ -10,6 +10,7 @@ use crate::{
         encoder::ldac::{ChannelMode, Packet, StreamEncoder},
         pcm::{PcmBlock, SampleRate},
     },
+    awdl::Suppressor,
     bluetooth::avdtp::{Driver, InputWait, Media, Submission},
     stream_wake::StreamWake,
 };
@@ -22,6 +23,7 @@ use tracing::{Level, enabled, info, trace};
 
 pub(super) struct Output<'a> {
     lifecycle: &'a mut Lifecycle,
+    awdl: Suppressor,
     encoder: StreamEncoder,
     config: StreamConfig,
     sent_samples: u64,
@@ -99,19 +101,22 @@ impl<'a> Output<'a> {
         encoder: StreamEncoder,
         report: &'a mut dyn FnMut(Event),
         sent_before: Duration,
-        metering: bool,
+        options: OutputOptions,
         trends: Option<StreamTrends>,
         lifecycle: &'a mut Lifecycle,
     ) -> Self {
         lifecycle.output_ready(Instant::now());
         Self {
             lifecycle,
+            awdl: Suppressor::new(options.pause_awdl),
             encoder,
             config,
             sent_samples: 0,
             report,
             sent_before,
-            meter: metering.then(|| Box::new(LevelMeter::new(config.sample_rate))),
+            meter: options
+                .telemetry
+                .then(|| Box::new(LevelMeter::new(config.sample_rate))),
             trends,
             dsp: DspProcessor::new(config.sample_rate, config.crossfeed),
         }
@@ -282,6 +287,7 @@ impl<'a> Output<'a> {
         if driver.is_suspended() {
             driver.resume()?;
         }
+        self.awdl.set_suppressed(true);
         if let Some(packet) = self.submit(driver, block)? {
             self.record_sent(packet)?;
         }
@@ -309,6 +315,7 @@ impl<'a> Output<'a> {
     }
 
     fn pcm_received(&mut self, input: Input) {
+        self.awdl.set_suppressed(true);
         if self.lifecycle.pcm_received() {
             (self.report)(Event::WaitingForAudio(input));
         }
@@ -395,11 +402,14 @@ impl<'a> Output<'a> {
     }
 
     fn wait_for_audio(&mut self, input: Input) {
+        // The headset may reject the later SUSPEND, leaving us waiting indefinitely.
+        self.awdl.set_suppressed(false);
         self.discontinuity();
         (self.report)(Event::WaitingForAudio(input));
     }
 
     fn mark_suspended(&mut self) {
+        self.awdl.set_suppressed(false);
         self.lifecycle.mark_suspended();
         self.discontinuity();
         (self.report)(Event::Suspended);
@@ -507,7 +517,7 @@ mod tests {
             encoder,
             report,
             Duration::ZERO,
-            false,
+            OutputOptions::default(),
             None,
             lifecycle,
         ))
@@ -521,6 +531,49 @@ mod tests {
             started: now,
             completed: now,
         }
+    }
+
+    #[test]
+    fn awdl_follows_pcm_idle_peer_suspend_and_output_drop() -> io::Result<()> {
+        use std::{io::Read, os::unix::net::UnixStream};
+
+        let mut report = |_| {};
+        let mut lifecycle = connected();
+        let mut output = output(&mut report, &mut lifecycle)?;
+        let (client, mut helper) = UnixStream::pair()?;
+        helper.set_nonblocking(true)?;
+        output.awdl = Suppressor::from_stream(client);
+
+        let mut next_command = || -> io::Result<u8> {
+            let mut byte = [0];
+            helper.read_exact(&mut byte)?;
+            Ok(byte[0])
+        };
+        let now = Instant::now();
+        output.pcm_received(Input::Hal);
+        output.record_sent(sent_packet(now))?;
+        output.pcm_received(Input::Hal);
+        assert_eq!(next_command()?, b'1');
+
+        output.input_idle_deadline(
+            Input::Hal,
+            now + WAIT_AFTER,
+            || panic!("early suspend"),
+            || Ok(()),
+        )?;
+        assert_eq!(next_command()?, b'0');
+
+        output.pcm_received(Input::Hal);
+        assert_eq!(next_command()?, b'1');
+        output.sync_endpoint(true, Input::Hal, || Ok(()))?;
+        assert_eq!(next_command()?, b'0');
+
+        output.pcm_received(Input::Hal);
+        assert_eq!(next_command()?, b'1');
+        drop(output);
+        assert_eq!(next_command()?, b'0');
+        assert_eq!(helper.read(&mut [0])?, 0);
+        Ok(())
     }
 
     #[test]
@@ -549,7 +602,10 @@ mod tests {
                 encoder,
                 &mut report,
                 Duration::ZERO,
-                metering,
+                OutputOptions {
+                    telemetry: metering,
+                    ..OutputOptions::default()
+                },
                 None,
                 &mut lifecycle,
             );
@@ -595,7 +651,7 @@ mod tests {
                 encoder(BitrateMode::Auto)?,
                 &mut report,
                 Duration::ZERO,
-                false,
+                OutputOptions::default(),
                 None,
                 &mut lifecycle,
             );
@@ -838,7 +894,7 @@ mod tests {
             encoder,
             &mut report,
             Duration::ZERO,
-            false,
+            OutputOptions::default(),
             None,
             &mut lifecycle,
         );

@@ -33,7 +33,9 @@ pub(super) fn render(frame: &mut Frame, body: Rect, menu: Menu) {
                 match value {
                     "On" => Style::new().fg(ACCENT),
                     "Ready" => Style::new().fg(Color::Green),
-                    "Not installed" | "Update" | "Reload" => Style::new().fg(Color::Yellow),
+                    "Not installed" | "Update" | "Reload" | "Stopped" => {
+                        Style::new().fg(Color::Yellow)
+                    }
                     _ => Style::new().fg(Color::DarkGray),
                 }
             };

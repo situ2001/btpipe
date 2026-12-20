@@ -174,7 +174,7 @@ fn stream(
                     state.options.config = next;
                     return Ok(true);
                 }
-                let trends = state.options.telemetry.then(|| {
+                let trends = state.options.output.telemetry.then(|| {
                     let started = *state.trend_started.get_or_insert_with(Instant::now);
                     StreamTrends::new(started, config.sample_rate)
                 });
@@ -188,7 +188,7 @@ fn stream(
                     encoder,
                     report,
                     state.sent,
-                    state.options.telemetry,
+                    state.options.output,
                     trends,
                     &mut state.lifecycle,
                 );

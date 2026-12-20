@@ -1,4 +1,6 @@
+mod admin;
 mod audio;
+mod awdl;
 mod bluetooth;
 mod cli;
 mod hal_protocol;

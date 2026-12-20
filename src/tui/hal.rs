@@ -53,15 +53,6 @@ set -eu
 destination=$1
 /bin/rm -rf "$destination"
 "#;
-const AUTHORIZE: &str = r#"
-on run argv
-    set commandText to "set --"
-    repeat with shellArgument in rest of argv
-        set commandText to commandText & " " & quoted form of (contents of shellArgument)
-    end repeat
-    do shell script (commandText & linefeed & item 1 of argv) with prompt "btpipe needs administrator access to manage its Core Audio output driver." with administrator privileges
-end run
-"#;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum HalStatus {
@@ -226,37 +217,36 @@ fn bundled_driver_requirement() -> String {
 
 pub(super) fn apply(action: HalAction) -> io::Result<()> {
     let destination = driver_path();
-    let mut command = Command::new("/usr/bin/osascript");
-    command.args(["-e", AUTHORIZE, "--"]);
-    let stage;
+    let authorize = |script: &str, arguments: &[&std::ffi::OsStr]| {
+        crate::admin::run(
+            "btpipe needs administrator access to manage its Core Audio output driver.",
+            action.failure_subject(),
+            script,
+            arguments,
+        )
+    };
     match action {
         HalAction::Install | HalAction::Update => {
-            stage = unpack_driver()?;
+            let stage = unpack_driver()?;
             let source = stage.path().join(BUNDLE_NAME);
             // Both verification steps require the same signed build across the authorization dialog.
             let requirement = bundled_driver_requirement();
             verify(&source, &requirement)?;
-            command
-                .arg(format!("{INSTALL_COMMAND}{RELOAD_COMMAND}"))
-                .arg(&destination)
-                .arg(source)
-                .arg(requirement);
+            authorize(
+                &format!("{INSTALL_COMMAND}{RELOAD_COMMAND}"),
+                &[destination.as_ref(), source.as_ref(), requirement.as_ref()],
+            )?;
         }
         HalAction::Reload => {
             verify(&destination, &driver_requirement())?;
-            command.arg(RELOAD_COMMAND);
+            authorize(RELOAD_COMMAND, &[])?;
         }
         HalAction::Uninstall => {
-            command
-                .arg(format!("{UNINSTALL_COMMAND}{RELOAD_COMMAND}"))
-                .arg(&destination);
+            authorize(
+                &format!("{UNINSTALL_COMMAND}{RELOAD_COMMAND}"),
+                &[destination.as_ref()],
+            )?;
         }
-    }
-
-    let output = command.output()?;
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        return Err(classify_osascript_error(action, &stderr));
     }
 
     let should_be_loaded = action != HalAction::Uninstall;
@@ -281,69 +271,4 @@ pub(super) fn apply(action: HalAction) -> io::Result<()> {
             "btpipe Output is still loaded after uninstalling the driver."
         },
     ))
-}
-
-fn classify_osascript_error(action: HalAction, stderr: &str) -> io::Error {
-    let trimmed = stderr.trim();
-    if trimmed.ends_with("(-128)") || trimmed.ends_with("(-60006)") {
-        return io::Error::new(
-            io::ErrorKind::Interrupted,
-            "Administrator authorization was not granted.",
-        );
-    }
-    if trimmed.ends_with("(-60005)") {
-        return io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            "Administrator authorization denied. An administrator account is required.",
-        );
-    }
-    if trimmed.ends_with("(-60007)") {
-        return io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            "Administrator prompt is unavailable in this session.",
-        );
-    }
-    if trimmed.ends_with("(-1743)") {
-        return io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            "macOS Automation permission is required to request administrator access.",
-        );
-    }
-    io::Error::other(format!("{} failed ({trimmed})", action.failure_subject()))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn classifies_macos_authorization_declines_and_denials() {
-        let canceled = classify_osascript_error(
-            HalAction::Install,
-            "42:110: execution error: User canceled. (-128)\n",
-        );
-        assert_eq!(canceled.kind(), io::ErrorKind::Interrupted);
-
-        let auth_canceled = classify_osascript_error(
-            HalAction::Update,
-            "execution error: Authorization canceled. (-60006)",
-        );
-        assert_eq!(auth_canceled.kind(), io::ErrorKind::Interrupted);
-
-        let denied = classify_osascript_error(
-            HalAction::Uninstall,
-            "execution error: Authorization denied. (-60005)",
-        );
-        assert_eq!(denied.kind(), io::ErrorKind::PermissionDenied);
-
-        let no_gui = classify_osascript_error(
-            HalAction::Reload,
-            "execution error: Interaction not allowed. (-60007)",
-        );
-        assert_eq!(no_gui.kind(), io::ErrorKind::PermissionDenied);
-
-        let other = classify_osascript_error(HalAction::Install, "ditto: permission error");
-        assert_eq!(other.kind(), io::ErrorKind::Other);
-        assert!(other.to_string().contains("HAL install failed"));
-    }
 }

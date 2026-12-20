@@ -25,7 +25,13 @@ pub(crate) struct StreamOptions {
     pub follow_rate: bool,
     pub auto_output: bool,
     pub reconnect: bool,
+    pub output: OutputOptions,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct OutputOptions {
     pub telemetry: bool,
+    pub pause_awdl: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]

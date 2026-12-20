@@ -14,9 +14,9 @@ pub(super) enum Context {
     Menu,
     Settings,
     SettingsDirty,
-    HalDialog,
-    HalDialogChoices,
-    ApplyingHal,
+    Dialog,
+    DialogChoices,
+    Applying,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -38,16 +38,18 @@ pub(super) enum Action {
     ToggleAutoOutput,
     ToggleAutoReconnect,
     ToggleFollowRate,
+    TogglePauseAwdl,
     ToggleTakeover,
     SwitchInput,
     ManageHal,
+    ManageAwdl,
     MoveSetting(isize),
     AdjustSetting(isize),
     ApplySettings,
     CancelSettings,
-    MoveHalChoice(isize),
-    ConfirmHal,
-    CloseHal,
+    MoveChoice(isize),
+    ConfirmChoice,
+    CloseDialog,
 }
 
 pub(super) fn registry() -> Registry<Context, Action> {
@@ -135,13 +137,13 @@ pub(super) fn registry() -> Registry<Context, Action> {
     );
 
     registry.register(
-        Local(At::HalDialogChoices),
+        Local(At::DialogChoices),
         "Select",
-        [(Up, Act::MoveHalChoice(-1)), (Down, Act::MoveHalChoice(1))],
+        [(Up, Act::MoveChoice(-1)), (Down, Act::MoveChoice(1))],
     );
-    for context in [At::HalDialog, At::HalDialogChoices] {
-        registry.register(Local(context), "Confirm", [(Enter, Act::ConfirmHal)]);
-        registry.register(Local(context), "Back", [(Esc, Act::CloseHal)]);
+    for context in [At::Dialog, At::DialogChoices] {
+        registry.register(Local(context), "Confirm", [(Enter, Act::ConfirmChoice)]);
+        registry.register(Local(context), "Back", [(Esc, Act::CloseDialog)]);
     }
     registry
 }
@@ -180,27 +182,27 @@ mod tests {
                 Some(Action::CancelSettings),
             ),
             (
-                Context::HalDialog,
-                Some(Action::ConfirmHal),
-                Some(Action::CloseHal),
+                Context::Dialog,
+                Some(Action::ConfirmChoice),
+                Some(Action::CloseDialog),
             ),
             (
-                Context::HalDialogChoices,
-                Some(Action::ConfirmHal),
-                Some(Action::CloseHal),
+                Context::DialogChoices,
+                Some(Action::ConfirmChoice),
+                Some(Action::CloseDialog),
             ),
-            (Context::ApplyingHal, None, None),
+            (Context::Applying, None, None),
         ] {
             assert_eq!(registry.resolve(context, enter), enter_action);
             assert_eq!(registry.resolve(context, escape), escape_action);
         }
         assert_eq!(
-            registry.resolve(Context::HalDialog, KeyEvent::from(KeyCode::Down)),
+            registry.resolve(Context::Dialog, KeyEvent::from(KeyCode::Down)),
             None
         );
         assert_eq!(
-            registry.resolve(Context::HalDialogChoices, KeyEvent::from(KeyCode::Down)),
-            Some(Action::MoveHalChoice(1))
+            registry.resolve(Context::DialogChoices, KeyEvent::from(KeyCode::Down)),
+            Some(Action::MoveChoice(1))
         );
     }
 
@@ -216,7 +218,7 @@ mod tests {
         for context in [
             Context::Menu,
             Context::SettingsDirty,
-            Context::ApplyingHal,
+            Context::Applying,
             Context::Reconnecting,
         ] {
             assert_eq!(registry.resolve(context, tab), None);
