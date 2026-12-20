@@ -1,5 +1,6 @@
 //! Private Objective-C selectors observed on macOS 27.3. CoreBluetooth
 //! owns both the connection to bluetoothd and the original channel socket.
+use super::setup::{Event, Failure};
 use crate::{
     bluetooth::{Device, REQUEST_TIMEOUT},
     run_loop,
@@ -27,6 +28,7 @@ use std::{
 unsafe extern "C" {}
 
 type Completion = Block<dyn Fn(*mut NSObject, isize)>;
+type Callback = RcBlock<dyn Fn(*mut NSObject, isize)>;
 
 fn class(name: &CStr) -> io::Result<&'static AnyClass> {
     AnyClass::get(name).ok_or_else(|| {
@@ -268,6 +270,12 @@ fn connected(peer: &NSObject) -> io::Result<bool> {
     Ok(state == PEER_CONNECTED)
 }
 
+fn internal_state(peer: &NSObject) -> io::Result<isize> {
+    verify::<(), isize>(peer.class(), sel!(internalState))?;
+    // SAFETY: CBClassicPeer.internalState is a checked NSInteger getter.
+    Ok(unsafe { msg_send![peer, internalState] })
+}
+
 pub(super) struct Peer {
     state: PeerState,
     manager: Manager,
@@ -275,12 +283,40 @@ pub(super) struct Peer {
 
 struct PeerState {
     raw: Retained<NSObject>,
-    callback: Option<RcBlock<dyn Fn(*mut NSObject, isize)>>,
+    callback: Option<Callback>,
+    disconnect_callback: Option<Callback>,
 }
 
-// SAFETY: The peer and its callback slot are only accessed on the manager
-// queue. The block captures only a SyncSender and the PSM.
+// SAFETY: The peer and its callback slots are only accessed on the manager
+// queue. Both blocks capture only a SyncSender and scalar values.
 unsafe impl Send for PeerState {}
+
+// CBClassicManager reports all peers through the same callback slot.
+fn peer_callback(peer: &NSObject, notify: impl Fn(isize) + Send + 'static) -> Callback {
+    let address = std::ptr::from_ref(peer) as usize;
+    RcBlock::new(move |raw, status| {
+        if raw as usize == address {
+            notify(status);
+        }
+    })
+}
+
+fn disconnect_callback(peer: &NSObject, notify: impl Fn() + Send + 'static) -> Callback {
+    peer_callback(peer, move |status| {
+        tracing::debug!(status, "CBClassicManager disconnectCallback");
+        notify();
+    })
+}
+
+fn connect_callback(peer: &NSObject, sender: mpsc::SyncSender<Failure>) -> Callback {
+    peer_callback(peer, move |status| {
+        tracing::debug!(status, "CBClassicManager connectCallback");
+        // Success establishes the ACL. Only Core Audio can confirm publication.
+        if status != 0 {
+            let _ = sender.try_send(Failure::Connect(status));
+        }
+    })
+}
 
 impl Peer {
     fn sync<T: Send>(&mut self, work: impl FnOnce(&NSObject, &mut PeerState) -> T + Send) -> T {
@@ -311,25 +347,69 @@ impl Peer {
             Ok::<_, io::Error>(PeerState {
                 raw: peer,
                 callback: None,
+                disconnect_callback: None,
             })
         })?;
         Ok(Self { state, manager })
     }
 
     pub(super) fn connected(&mut self) -> io::Result<bool> {
-        self.sync(|_, state| connected(&state.raw))
+        self.sync(|_, state| {
+            Ok(connected(&state.raw)? && internal_state(&state.raw)? == PEER_CONNECTED)
+        })
     }
 
-    pub(super) fn connect(&mut self) -> io::Result<()> {
-        self.sync(|manager, state| {
-            verify::<(&NSObject, &Options), ()>(manager.class(), sel!(connectPeer:options:))?;
-            let options = Options::new();
-            // SAFETY: This manager owns the peer. The channel owner waits for HAL publication.
-            unsafe {
-                let _: () = msg_send![manager, connectPeer: &*state.raw, options: &*options];
+    pub(super) fn wait_for_publication(
+        &mut self,
+        connect: bool,
+        check_owner: impl Fn() -> io::Result<()>,
+        published: impl Fn() -> io::Result<bool>,
+    ) -> io::Result<Event> {
+        let receiver = self.sync(|manager, state| {
+            let peer = &*state.raw;
+            // A disconnect may have landed between the rejected open and this wait.
+            if !connect && internal_state(peer)? != PEER_CONNECTED {
+                return Ok::<_, io::Error>(None);
             }
-            Ok(())
-        })
+            verify::<(&Completion,), ()>(manager.class(), sel!(setDisconnectCallback:))?;
+            if connect {
+                verify::<(&Completion,), ()>(manager.class(), sel!(setConnectCallback:))?;
+                verify::<(&NSObject, &Options), ()>(manager.class(), sel!(connectPeer:options:))?;
+            }
+            let (sender, receiver) = mpsc::sync_channel(1);
+            let callback = connect.then(|| connect_callback(peer, sender.clone()));
+            let disconnect = disconnect_callback(peer, move || {
+                let _ = sender.try_send(Failure::PeerDisconnected);
+            });
+            // SAFETY: Install the checked callbacks on the manager queue before
+            // starting the request. The owner keeps both blocks alive during the wait.
+            unsafe {
+                let _: () = msg_send![manager, setDisconnectCallback: &*disconnect];
+                if let Some(callback) = &callback {
+                    let _: () = msg_send![manager, setConnectCallback: &**callback];
+                    let _: () = msg_send![manager, connectPeer: peer, options: &*Options::new()];
+                }
+            }
+            state.callback = callback;
+            state.disconnect_callback = Some(disconnect);
+            Ok(Some(receiver))
+        })?;
+        let Some(receiver) = receiver else {
+            return Ok(Event::Failed(Failure::PeerDisconnected));
+        };
+        let result = wait_for_publication(&receiver, check_owner, published);
+        self.sync(|manager, state| {
+            // SAFETY: The verified setters accept nil, including after cancellation.
+            unsafe {
+                if connect {
+                    let _: () = msg_send![manager, setConnectCallback: None::<&Completion>];
+                }
+                let _: () = msg_send![manager, setDisconnectCallback: None::<&Completion>];
+            }
+            state.callback = None;
+            state.disconnect_callback = None;
+        });
+        result
     }
 
     pub(super) fn cancel(&mut self) -> io::Result<()> {
@@ -341,6 +421,25 @@ impl Peer {
             }
             Ok(())
         })
+    }
+}
+
+fn wait_for_publication(
+    receiver: &mpsc::Receiver<Failure>,
+    check_owner: impl Fn() -> io::Result<()>,
+    published: impl Fn() -> io::Result<bool>,
+) -> io::Result<Event> {
+    loop {
+        check_owner()?;
+        match receiver.try_recv() {
+            Ok(reason) => return Ok(Event::Failed(reason)),
+            Err(TryRecvError::Disconnected) => return Err(io::ErrorKind::BrokenPipe.into()),
+            Err(TryRecvError::Empty) => {}
+        }
+        if published()? {
+            return Ok(Event::Published);
+        }
+        run_loop::wait_until(Instant::now() + Duration::from_millis(20));
     }
 }
 
@@ -401,63 +500,100 @@ impl Channel {
     }
 }
 
+pub(super) enum OpenOutcome {
+    Channel(Channel),
+    Failed(Failure),
+}
+
+fn open_callback(psm: u16, sender: mpsc::SyncSender<io::Result<OpenOutcome>>) -> Callback {
+    // The selector encodes the block as @? only. Its observed parameters
+    // are CBL2CAPChannel * (nullable) and NSInteger status.
+    RcBlock::new(move |raw, status| {
+        tracing::debug!(psm, status, "openL2CAPChannel: completion");
+        let result = if status != 0 {
+            Ok(OpenOutcome::Failed(Failure::Rejected(status)))
+        } else {
+            // SAFETY: The framework lends a nullable object for the callback.
+            unsafe { Retained::retain(raw) }
+                .ok_or_else(|| io::Error::other("missing Classic channel"))
+                .and_then(|channel| Channel::from_callback(channel, psm))
+                .map(OpenOutcome::Channel)
+        };
+        let _ = sender.try_send(result);
+    })
+}
+
 impl Peer {
     pub(super) fn open(
         &mut self,
         psm: u16,
         check_owner: impl Fn() -> io::Result<()>,
-    ) -> io::Result<Channel> {
-        let receiver = self.sync(|_, state| {
+    ) -> io::Result<OpenOutcome> {
+        let receiver = self.sync(|manager, state| {
             let peer = &*state.raw;
+            // CBClassicPeer ignores L2CAP_OPENED unless internalState == PEER_CONNECTED.
+            let internal_state = internal_state(peer)?;
+            if internal_state != PEER_CONNECTED {
+                tracing::debug!(
+                    psm,
+                    internal_state,
+                    "Skipping openL2CAPChannel: disconnected"
+                );
+                return Ok::<_, io::Error>(None);
+            }
             verify::<(&Completion,), ()>(peer.class(), sel!(setConnectL2CAPCallback:))?;
             verify::<(u16,), ()>(peer.class(), sel!(openL2CAPChannel:))?;
+            verify::<(&Completion,), ()>(manager.class(), sel!(setDisconnectCallback:))?;
 
             let (sender, receiver) = mpsc::sync_channel(1);
-            // The selector encodes the block as @? only. Its observed parameters
-            // are CBL2CAPChannel * (nullable) and NSInteger status.
-            let callback: RcBlock<dyn Fn(*mut NSObject, isize)> =
-                RcBlock::new(move |raw, status| {
-                    let result = if status != 0 {
-                        Err(io::Error::new(
-                            io::ErrorKind::NotConnected,
-                            format!("CoreBluetooth open PSM {psm}, status {status}"),
-                        ))
-                    } else {
-                        // SAFETY: The framework lends a nullable object for the callback.
-                        unsafe { Retained::retain(raw) }
-                            .ok_or_else(|| io::Error::other("missing Classic channel"))
-                            .and_then(|channel| Channel::from_callback(channel, psm))
-                    };
-                    let _ = sender.try_send(result);
-                });
-            // SAFETY: Both signatures were verified. This isolated process owns the
-            // peer's callback slot, and the block owns its sender across queue hops.
+            let disconnect_sender = sender.clone();
+            let callback = open_callback(psm, sender);
+            // CBClassicManager clears peer.internalState on disconnect, causing
+            // CBClassicPeer to drop any later L2CAP_OPENED for this session.
+            let disconnect = disconnect_callback(peer, move || {
+                let _ =
+                    disconnect_sender.try_send(Ok(OpenOutcome::Failed(Failure::PeerDisconnected)));
+            });
+            // SAFETY: All selectors were verified. This isolated process owns the
+            // manager and peer callback slots, and both blocks own their senders.
             unsafe {
+                let _: () = msg_send![manager, setDisconnectCallback: &*disconnect];
                 let _: () = msg_send![peer, setConnectL2CAPCallback: &*callback];
                 let _: () = msg_send![peer, openL2CAPChannel: psm];
             }
             state.callback = Some(callback);
-            Ok::<_, io::Error>(receiver)
+            state.disconnect_callback = Some(disconnect);
+            Ok(Some(receiver))
         })?;
-        let result = loop {
-            match receiver.try_recv() {
-                Ok(result) => break result,
-                Err(TryRecvError::Disconnected) => break Err(io::ErrorKind::BrokenPipe.into()),
-                Err(TryRecvError::Empty) => {}
-            }
-            if let Err(error) = check_owner() {
-                break Err(error);
-            }
-            run_loop::wait_until(Instant::now() + Duration::from_millis(5));
+        let Some(receiver) = receiver else {
+            return Ok(OpenOutcome::Failed(Failure::PeerDisconnected));
         };
-        self.sync(|_, state| {
-            // SAFETY: The setter accepts nil. Unregister on success and cancellation.
+        let result = wait_for_open(&receiver, check_owner);
+        self.sync(|manager, state| {
+            // SAFETY: Both setters accept nil. Unregister on completion and cancellation.
             unsafe {
                 let _: () = msg_send![&*state.raw, setConnectL2CAPCallback: None::<&Completion>];
+                let _: () = msg_send![manager, setDisconnectCallback: None::<&Completion>];
             }
             state.callback = None;
+            state.disconnect_callback = None;
         });
         result
+    }
+}
+
+fn wait_for_open(
+    receiver: &mpsc::Receiver<io::Result<OpenOutcome>>,
+    check_owner: impl Fn() -> io::Result<()>,
+) -> io::Result<OpenOutcome> {
+    loop {
+        check_owner()?;
+        match receiver.try_recv() {
+            Ok(result) => return result,
+            Err(TryRecvError::Disconnected) => return Err(io::ErrorKind::BrokenPipe.into()),
+            Err(TryRecvError::Empty) => {}
+        }
+        run_loop::wait_until(Instant::now() + Duration::from_millis(5));
     }
 }
 
@@ -476,6 +612,86 @@ mod tests {
             peer_string(Some(NSObject::new()))
                 .is_err_and(|error| error.kind() == io::ErrorKind::InvalidData)
         );
+        Ok(())
+    }
+
+    #[test]
+    fn connect_failure_stops_cold_takeover_before_the_next_audio_poll() -> io::Result<()> {
+        use super::super::setup::{Action, Setup};
+        let mut setup = Setup::new();
+        let action = setup.next(Event::Observed {
+            connected: false,
+            published: false,
+        });
+        assert_eq!(action, Action::Publish { connect: true });
+
+        let peer = NSObject::new();
+        let (sender, receiver) = mpsc::sync_channel(1);
+        let callback = connect_callback(&peer, sender);
+        callback.call((Retained::as_ptr(&peer).cast_mut(), 704));
+        let event = wait_for_publication(&receiver, || Ok(()), || panic!("waiting after failure"))?;
+        let Action::Fail { reason } = setup.next(event) else {
+            panic!("connect failure must end setup");
+        };
+        let error = reason.error(25);
+        assert_eq!(error.kind(), io::ErrorKind::NotConnected);
+        assert!(error.to_string().contains("704"));
+        Ok(())
+    }
+
+    #[test]
+    fn callbacks_filter_other_peers_and_acl_success_still_needs_publication() -> io::Result<()> {
+        let peer = NSObject::new();
+        let other = NSObject::new();
+        let (sender, receiver) = mpsc::sync_channel(1);
+        let connect = connect_callback(&peer, sender.clone());
+        let disconnect = disconnect_callback(&peer, move || {
+            let _ = sender.try_send(Failure::PeerDisconnected);
+        });
+        connect.call((Retained::as_ptr(&other).cast_mut(), 704));
+        disconnect.call((Retained::as_ptr(&other).cast_mut(), 719));
+        connect.call((Retained::as_ptr(&peer).cast_mut(), 0));
+        assert_eq!(receiver.try_recv(), Err(TryRecvError::Empty));
+        let event = wait_for_publication(&receiver, || Ok(()), || Ok(true))?;
+        assert!(matches!(event, Event::Published));
+        disconnect.call((Retained::as_ptr(&peer).cast_mut(), 719));
+        let event = wait_for_publication(&receiver, || Ok(()), || panic!("disconnected"))?;
+        assert!(matches!(event, Event::Failed(Failure::PeerDisconnected)));
+        Ok(())
+    }
+
+    #[test]
+    fn rejected_open_preserves_the_status_without_requiring_a_channel() -> io::Result<()> {
+        let (sender, receiver) = mpsc::sync_channel(1);
+        let callback = open_callback(25, sender);
+        callback.call((std::ptr::null_mut(), 454));
+        drop(callback);
+        let outcome = wait_for_open(&receiver, || Ok(()))?;
+        assert!(matches!(
+            outcome,
+            OpenOutcome::Failed(Failure::Rejected(454))
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn parent_stop_interrupts_pending_publication_and_open() {
+        let stopped = || Err(io::ErrorKind::BrokenPipe.into());
+        let (_sender, pending) = mpsc::sync_channel(1);
+        let result =
+            wait_for_publication(&pending, stopped, || panic!("polled Core Audio after stop"));
+        assert!(result.is_err_and(|error| error.kind() == io::ErrorKind::BrokenPipe));
+
+        let (_sender, pending) = mpsc::sync_channel(1);
+        let result = wait_for_open(&pending, stopped);
+        assert!(result.is_err_and(|error| error.kind() == io::ErrorKind::BrokenPipe));
+    }
+
+    #[test]
+    fn classic_connection_selectors_match_runtime() -> io::Result<()> {
+        verify::<(&Completion,), ()>(class(c"CBClassicManager")?, sel!(setConnectCallback:))?;
+        verify::<(&Completion,), ()>(class(c"CBClassicManager")?, sel!(setDisconnectCallback:))?;
+        verify::<(), isize>(class(c"CBClassicPeer")?, sel!(internalState))?;
         Ok(())
     }
 }

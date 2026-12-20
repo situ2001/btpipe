@@ -258,7 +258,7 @@ mod tests {
     #[test]
     fn transferred_channel_survives_sender_close_and_preserves_mtu() -> io::Result<()> {
         let (control, mut owner) = UnixStream::pair()?;
-        owner.write_all(&[PUBLISH, RELEASE, OPEN])?;
+        owner.write_all(&[RELEASE, OPEN, PUBLISH, RELEASE, OPEN])?;
         let (channel, mut sink) = UnixStream::pair()?;
         send_channel(&owner, channel.as_fd(), 895)?;
         drop(channel);

@@ -1,5 +1,6 @@
 mod owner;
 mod session;
+mod setup;
 mod socket;
 mod spi;
 

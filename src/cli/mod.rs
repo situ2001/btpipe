@@ -103,11 +103,6 @@ pub(crate) fn run() -> ExitCode {
     let cli = Cli::parse();
     let result = match cli.command.unwrap_or(Command::Tui) {
         Command::Tui => tui::run(),
-        Command::ClassicChannel {
-            address,
-            psm,
-            takeover,
-        } => bluetooth::run_channel_owner(&address, psm, takeover),
         command => {
             let logs = logging::Logs::start();
             let result = if cli.tui_events {
@@ -133,6 +128,11 @@ pub(crate) fn run() -> ExitCode {
 
 fn execute(command: Command, tui_worker: bool, report: &mut dyn FnMut(Event)) -> io::Result<()> {
     match command {
+        Command::ClassicChannel {
+            address,
+            psm,
+            takeover,
+        } => bluetooth::run_channel_owner(&address, psm, takeover)?,
         Command::List => {
             let devices = bluetooth::paired_devices()?;
             if devices.is_empty() {
@@ -191,7 +191,7 @@ fn execute(command: Command, tui_worker: bool, report: &mut dyn FnMut(Event)) ->
                 &mut |event| report(Event::Playback(event)),
             )?;
         }
-        Command::Tui | Command::ClassicChannel { .. } => unreachable!("handled before logging"),
+        Command::Tui => unreachable!("handled before logging"),
     }
     Ok(())
 }

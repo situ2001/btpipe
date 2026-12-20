@@ -1,5 +1,9 @@
 //! Entry point for the isolated CoreBluetooth channel owner.
-use super::{session, spi::Peer};
+use super::{
+    session,
+    setup::{Action, Event, Setup},
+    spi::{Channel, OpenOutcome, Peer},
+};
 use crate::{audio::has_device_uid_prefix, run_loop};
 use rustix::net::{RecvFlags, recv};
 use std::{
@@ -39,28 +43,7 @@ fn serve(mut control: &UnixStream, address: &str, psm: u16, takeover: bool) -> i
             "invalid Classic channel role",
         ));
     }
-    let check_owner = move || check_parent(control);
-    let prefix = crate::bluetooth::device_address(address);
-    let mut peer = Peer::lookup(address, check_owner)?;
-    if takeover {
-        let mut published = has_device_uid_prefix(&prefix)?;
-        if !published && !peer.connected()? {
-            check_owner()?;
-            control.write_all(&[session::PUBLISH])?;
-            peer.connect()?;
-            wait_for_audio_device(&prefix, true, check_owner)?;
-            published = true;
-        }
-        if published {
-            check_owner()?;
-            control.write_all(&[session::RELEASE])?;
-            peer.cancel()?;
-            wait_for_audio_device(&prefix, false, check_owner)?;
-        }
-    }
-    check_owner()?;
-    control.write_all(&[session::OPEN])?;
-    let channel = peer.open(psm, check_owner)?;
+    let (_peer, channel) = open_channel(control, address, psm, takeover)?;
     session::send_channel(control, channel.socket.as_fd(), channel.mtu)?;
     // Only the duplicate used for SCM_RIGHTS can close now. The framework
     // reference lives until the control connection closes.
@@ -69,6 +52,63 @@ fn serve(mut control: &UnixStream, address: &str, psm: u16, takeover: bool) -> i
     // transferred the only event for this thread is EOF from the parent.
     let _ = control.read_exact(&mut [0]);
     Ok(())
+}
+
+fn open_channel(
+    mut control: &UnixStream,
+    address: &str,
+    psm: u16,
+    takeover: bool,
+) -> io::Result<(Peer, Channel)> {
+    let check_owner = move || check_parent(control);
+    let prefix = crate::bluetooth::device_address(address);
+    let published = || has_device_uid_prefix(&prefix);
+    let mut setup = Setup::new();
+    loop {
+        let mut peer = Peer::lookup(address, check_owner)?;
+        let mut event = if takeover {
+            let connected = peer.connected()?;
+            let published = published()?;
+            tracing::debug!(psm, connected, published, "Classic takeover peer");
+            Event::Observed {
+                connected,
+                published,
+            }
+        } else {
+            Event::Direct
+        };
+        loop {
+            check_owner()?;
+            let action = setup.next(event);
+            tracing::debug!(psm, ?event, ?action, "Classic channel setup");
+            event = match action {
+                Action::Lookup {} => {
+                    // A disconnected CBClassicPeer drops subsequent L2CAP_OPENED
+                    // replies. Drop it and its manager before the next lookup.
+                    tracing::debug!(psm, "Resetting Classic takeover with a fresh peer");
+                    break;
+                }
+                Action::Publish { connect } => {
+                    control.write_all(&[session::PUBLISH])?;
+                    peer.wait_for_publication(connect, check_owner, published)?
+                }
+                Action::Release {} => {
+                    control.write_all(&[session::RELEASE])?;
+                    peer.cancel()?;
+                    wait_for_release(check_owner, published)?;
+                    Event::Released
+                }
+                Action::Open { .. } => {
+                    control.write_all(&[session::OPEN])?;
+                    match peer.open(psm, check_owner)? {
+                        OpenOutcome::Channel(channel) => return Ok((peer, channel)),
+                        OpenOutcome::Failed(reason) => Event::Failed(reason),
+                    }
+                }
+                Action::Fail { reason } => return Err(reason.error(psm)),
+            };
+        }
+    }
 }
 
 // The control socket carries data only towards the parent. EOF means that
@@ -88,17 +128,18 @@ fn check_parent(control: &UnixStream) -> io::Result<()> {
     }
 }
 
-fn wait_for_audio_device(
-    prefix: &str,
-    published: bool,
+fn wait_for_release(
     check_owner: impl Fn() -> io::Result<()>,
+    published: impl Fn() -> io::Result<bool>,
 ) -> io::Result<()> {
-    // The parent owns the channel-open deadline, including takeover.
-    while has_device_uid_prefix(prefix)? != published {
+    // The parent owns one deadline across all setup actions and peer resets.
+    loop {
         check_owner()?;
+        if !published()? {
+            return Ok(());
+        }
         run_loop::wait_until(Instant::now() + Duration::from_millis(20));
     }
-    Ok(())
 }
 
 #[cfg(test)]
@@ -106,13 +147,16 @@ mod tests {
     use super::*;
 
     #[test]
-    fn owner_detects_playback_shutdown_without_waiting_for_data() -> io::Result<()> {
+    fn parent_stop_interrupts_lookup_and_release() -> io::Result<()> {
         let (control, parent) = UnixStream::pair()?;
         check_parent(&control)?;
         parent.shutdown(std::net::Shutdown::Write)?;
-        assert!(
-            check_parent(&control).is_err_and(|error| error.kind() == io::ErrorKind::BrokenPipe)
-        );
+        let stopped = || check_parent(&control);
+        assert!(stopped().is_err_and(|error| error.kind() == io::ErrorKind::BrokenPipe));
+        let lookup = open_channel(&control, "", 25, true);
+        assert!(lookup.is_err_and(|error| error.kind() == io::ErrorKind::BrokenPipe));
+        let release = wait_for_release(stopped, || panic!("polled Core Audio after stop"));
+        assert!(release.is_err_and(|error| error.kind() == io::ErrorKind::BrokenPipe));
         Ok(())
     }
 }
