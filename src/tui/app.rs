@@ -20,9 +20,9 @@ use super::{
 };
 use crate::{
     audio::capture::Input,
-    awdl,
     bluetooth::{Device, avdtp::Sink},
     playback::StreamConfig,
+    workarounds::awdl,
 };
 use std::{
     collections::HashMap,

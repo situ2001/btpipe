@@ -1,5 +1,5 @@
 use super::{App, Choice, Dialog, Focus, Setup};
-use crate::awdl::{self, Action, Status};
+use crate::workarounds::awdl::{self, Action, Status};
 
 pub(super) fn menu_label(status: Status) -> &'static str {
     match status {

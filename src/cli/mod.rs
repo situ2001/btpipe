@@ -8,13 +8,13 @@ use crate::{
         encoder::ldac::{BitDepth, Bitrate, BitrateMode, ChannelMode},
         pcm::SampleRate,
     },
-    awdl,
     bluetooth::{self, avdtp::Session},
     playback::{self, OutputOptions, StreamConfig, StreamOptions},
     tui::{
         self,
         protocol::{self, Event},
     },
+    workarounds::awdl,
 };
 use clap::{Args, Parser, Subcommand};
 use std::{io, process::ExitCode, str::FromStr};

@@ -1,8 +1,8 @@
 use super::App;
 use crate::{
     audio::capture::Input,
-    awdl,
     tui::hal::{self, HalAction, HalStatus},
+    workarounds::awdl,
 };
 use std::{
     io,

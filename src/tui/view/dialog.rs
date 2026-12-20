@@ -1,9 +1,9 @@
 use super::{ACCENT, padded_panel, terminal_text};
-use crate::awdl::{Action as AwdlAction, Status as AwdlStatus};
 use crate::tui::{
     app::{Choice, Dialog, Feedback, Setup},
     hal::{HalAction, HalStatus},
 };
+use crate::workarounds::awdl::{Action as AwdlAction, Status as AwdlStatus};
 use ratatui::{
     Frame,
     layout::{Constraint, Rect},

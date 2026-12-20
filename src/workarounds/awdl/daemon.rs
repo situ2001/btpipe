@@ -263,7 +263,7 @@ impl<Ops: InterfaceOps> Suppression<Ops> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::awdl::client;
+    use crate::workarounds::awdl::client;
     use std::{
         cell::Cell, ffi::CStr, fs, os::unix::net::UnixDatagram, path::Path, sync::mpsc, thread,
     };

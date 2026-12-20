@@ -4,7 +4,7 @@ use super::{
     setup::{Action, Event, Setup},
     spi::{Channel, OpenOutcome, Peer},
 };
-use crate::{audio::has_device_uid_prefix, run_loop};
+use crate::{audio::has_device_uid_prefix, run_loop, workarounds::NativeWarmup};
 use rustix::net::{RecvFlags, recv};
 use std::{
     io::{self, Read, Write},
@@ -94,8 +94,13 @@ fn open_channel(
                 }
                 Action::Release {} => {
                     control.write_all(&[session::RELEASE])?;
+                    let mut warmup = NativeWarmup::start(&prefix, check_owner)?;
                     peer.cancel()?;
-                    wait_for_release(check_owner, published)?;
+                    let release_started = Instant::now();
+                    wait_for_release(check_owner, published, || {
+                        warmup.stop_if_release_elapsed(release_started.elapsed());
+                    })?;
+                    warmup.stop();
                     Event::Released
                 }
                 Action::Open { .. } => {
@@ -131,6 +136,7 @@ fn check_parent(control: &UnixStream) -> io::Result<()> {
 fn wait_for_release(
     check_owner: impl Fn() -> io::Result<()>,
     published: impl Fn() -> io::Result<bool>,
+    mut on_wait: impl FnMut(),
 ) -> io::Result<()> {
     // The parent owns one deadline across all setup actions and peer resets.
     loop {
@@ -138,6 +144,7 @@ fn wait_for_release(
         if !published()? {
             return Ok(());
         }
+        on_wait();
         run_loop::wait_until(Instant::now() + Duration::from_millis(20));
     }
 }
@@ -155,7 +162,7 @@ mod tests {
         assert!(stopped().is_err_and(|error| error.kind() == io::ErrorKind::BrokenPipe));
         let lookup = open_channel(&control, "", 25, true);
         assert!(lookup.is_err_and(|error| error.kind() == io::ErrorKind::BrokenPipe));
-        let release = wait_for_release(stopped, || panic!("polled Core Audio after stop"));
+        let release = wait_for_release(stopped, || panic!("polled Core Audio after stop"), || {});
         assert!(release.is_err_and(|error| error.kind() == io::ErrorKind::BrokenPipe));
         Ok(())
     }

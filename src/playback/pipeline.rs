@@ -10,9 +10,9 @@ use crate::{
         encoder::ldac::{ChannelMode, Packet, StreamEncoder},
         pcm::{PcmBlock, SampleRate},
     },
-    awdl::Suppressor,
     bluetooth::avdtp::{Driver, InputWait, Media, Submission},
     stream_wake::StreamWake,
+    workarounds::awdl::Suppressor,
 };
 use std::{
     io,
