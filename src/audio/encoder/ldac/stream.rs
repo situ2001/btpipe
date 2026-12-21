@@ -7,8 +7,8 @@ use std::{io, time::Instant};
 #[serde(from = "StoredMode", into = "StoredMode")]
 pub(crate) enum BitrateMode {
     Fixed(Bitrate),
-    #[default]
     Auto,
+    #[default]
     AutoSq,
 }
 

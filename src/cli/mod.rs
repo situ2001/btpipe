@@ -76,9 +76,9 @@ enum Command {
         /// PCM format at the LDAC encoder input
         #[arg(long, value_enum, default_value = "float32")]
         bit_depth: BitDepth,
-        /// Fixed LDAC bitrate in kbps, auto, or auto-max:<max-kbps>
-        #[arg(long, value_name = "kbps|auto|auto-max:<max>", default_value = "auto")]
-        bitrate: BitrateArg,
+        /// Fixed LDAC bitrate in kbps, auto, or auto-max:<max-kbps>. Defaults to adaptive SQ (660 kbps at 48/96 kHz, 606 at 44.1/88.2 kHz).
+        #[arg(long, value_name = "kbps|auto|auto-max:<max>")]
+        bitrate: Option<BitrateArg>,
         /// LDAC channel mode
         #[arg(long, value_enum, default_value = "stereo")]
         channel_mode: ChannelMode,
@@ -209,7 +209,11 @@ fn execute(command: Command, tui_worker: bool, report: &mut dyn FnMut(Event)) ->
             pause_awdl,
             headset,
         } => {
-            let bitrate = bitrate.for_rate(sample_rate).map_err(io::Error::other)?;
+            let bitrate = bitrate
+                .map(|arg| arg.for_rate(sample_rate))
+                .transpose()
+                .map_err(io::Error::other)?
+                .unwrap_or_default();
             playback::stream_system_audio(
                 &headset,
                 bluetooth.takeover,
@@ -444,7 +448,7 @@ mod cli_tests {
         .unwrap();
         assert!(cli.tui_events);
         assert!(
-            matches!(cli.command, Some(Command::Stream { bluetooth: BluetoothArgs { takeover: true }, input: Input::Hal, bitrate: BitrateArg::Auto, reconnect: true, headset, .. }) if headset == "00-1A-7D-DA-71-13")
+            matches!(cli.command, Some(Command::Stream { bluetooth: BluetoothArgs { takeover: true }, input: Input::Hal, bitrate: Some(BitrateArg::Auto), reconnect: true, headset, .. }) if headset == "00-1A-7D-DA-71-13")
         );
     }
 
@@ -469,7 +473,7 @@ mod cli_tests {
         let Some(Command::Stream {
             bluetooth,
             input: Input::Hal,
-            bitrate: BitrateArg::Auto,
+            bitrate: None,
             reconnect: false,
             pause_awdl: false,
             headset,
@@ -478,6 +482,7 @@ mod cli_tests {
         else {
             panic!("expected an adaptive HAL stream");
         };
+        assert_eq!(BitrateMode::default(), BitrateMode::AutoSq);
         assert!(!bluetooth.takeover);
         assert_eq!(headset, "Your headset");
     }
@@ -516,7 +521,7 @@ mod cli_tests {
         .unwrap();
         let Some(Command::Stream {
             input: Input::Tap,
-            bitrate: BitrateArg::Fixed(bitrate),
+            bitrate: Some(BitrateArg::Fixed(bitrate)),
             ..
         }) = cli.command
         else {
@@ -543,7 +548,11 @@ mod cli_tests {
         ] {
             let cli =
                 Cli::try_parse_from(["btpipe", "stream", "--bitrate", raw, "Headset"]).unwrap();
-            let Some(Command::Stream { bitrate, .. }) = cli.command else {
+            let Some(Command::Stream {
+                bitrate: Some(bitrate),
+                ..
+            }) = cli.command
+            else {
                 panic!("expected stream command");
             };
             assert_eq!(bitrate.for_rate(rate).unwrap(), expected);
