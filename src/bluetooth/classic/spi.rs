@@ -52,6 +52,7 @@ fn verify<Args: EncodeArguments, Return: EncodeReturn>(
 }
 
 type Options = NSDictionary<NSString, NSObject>;
+const PEER_DISCONNECTED: isize = 0;
 const PEER_CONNECTED: isize = 2;
 const POWERED_ON: isize = 5;
 
@@ -236,7 +237,7 @@ fn paired_peers(manager: &NSObject) -> io::Result<Vec<Device>> {
             devices.push(Device {
                 address: crate::bluetooth::device_address(&address),
                 name: peer_string(name)?.unwrap_or_default(),
-                connected: connected(&peer)?,
+                connected: peer_state(&peer)? == PEER_CONNECTED,
             });
         }
     }
@@ -263,11 +264,10 @@ fn verify_peer(peer: &NSObject) -> io::Result<()> {
     Ok(())
 }
 
-fn connected(peer: &NSObject) -> io::Result<bool> {
+fn peer_state(peer: &NSObject) -> io::Result<isize> {
     verify::<(), isize>(peer.class(), sel!(state))?;
     // SAFETY: CBClassicPeer.state is a checked NSInteger getter.
-    let state: isize = unsafe { msg_send![peer, state] };
-    Ok(state == PEER_CONNECTED)
+    Ok(unsafe { msg_send![peer, state] })
 }
 
 fn internal_state(peer: &NSObject) -> io::Result<isize> {
@@ -353,31 +353,26 @@ impl Peer {
         Ok(Self { state, manager })
     }
 
-    pub(super) fn connected(&mut self) -> io::Result<bool> {
+    pub(super) fn disconnected(&mut self) -> io::Result<bool> {
         self.sync(|_, state| {
-            Ok(connected(&state.raw)? && internal_state(&state.raw)? == PEER_CONNECTED)
+            // The profile state can clear before the manager reports ACL loss.
+            Ok(peer_state(&state.raw)? == PEER_DISCONNECTED
+                && internal_state(&state.raw)? == PEER_DISCONNECTED)
         })
     }
 
-    pub(super) fn wait_for_publication(
+    pub(super) fn connect_and_wait_for_publication(
         &mut self,
-        connect: bool,
         check_owner: impl Fn() -> io::Result<()>,
         published: impl Fn() -> io::Result<bool>,
     ) -> io::Result<Event> {
         let receiver = self.sync(|manager, state| {
             let peer = &*state.raw;
-            // A disconnect may have landed between the rejected open and this wait.
-            if !connect && internal_state(peer)? != PEER_CONNECTED {
-                return Ok::<_, io::Error>(None);
-            }
             verify::<(&Completion,), ()>(manager.class(), sel!(setDisconnectCallback:))?;
-            if connect {
-                verify::<(&Completion,), ()>(manager.class(), sel!(setConnectCallback:))?;
-                verify::<(&NSObject, &Options), ()>(manager.class(), sel!(connectPeer:options:))?;
-            }
+            verify::<(&Completion,), ()>(manager.class(), sel!(setConnectCallback:))?;
+            verify::<(&NSObject, &Options), ()>(manager.class(), sel!(connectPeer:options:))?;
             let (sender, receiver) = mpsc::sync_channel(1);
-            let callback = connect.then(|| connect_callback(peer, sender.clone()));
+            let callback = connect_callback(peer, sender.clone());
             let disconnect = disconnect_callback(peer, move || {
                 let _ = sender.try_send(Failure::PeerDisconnected);
             });
@@ -385,25 +380,18 @@ impl Peer {
             // starting the request. The owner keeps both blocks alive during the wait.
             unsafe {
                 let _: () = msg_send![manager, setDisconnectCallback: &*disconnect];
-                if let Some(callback) = &callback {
-                    let _: () = msg_send![manager, setConnectCallback: &**callback];
-                    let _: () = msg_send![manager, connectPeer: peer, options: &*Options::new()];
-                }
+                let _: () = msg_send![manager, setConnectCallback: &*callback];
+                let _: () = msg_send![manager, connectPeer: peer, options: &*Options::new()];
             }
-            state.callback = callback;
+            state.callback = Some(callback);
             state.disconnect_callback = Some(disconnect);
-            Ok(Some(receiver))
+            Ok::<_, io::Error>(receiver)
         })?;
-        let Some(receiver) = receiver else {
-            return Ok(Event::Failed(Failure::PeerDisconnected));
-        };
         let result = wait_for_publication(&receiver, check_owner, published);
         self.sync(|manager, state| {
             // SAFETY: The verified setters accept nil, including after cancellation.
             unsafe {
-                if connect {
-                    let _: () = msg_send![manager, setConnectCallback: None::<&Completion>];
-                }
+                let _: () = msg_send![manager, setConnectCallback: None::<&Completion>];
                 let _: () = msg_send![manager, setDisconnectCallback: None::<&Completion>];
             }
             state.callback = None;
@@ -508,16 +496,23 @@ pub(super) enum OpenOutcome {
 fn open_callback(psm: u16, sender: mpsc::SyncSender<io::Result<OpenOutcome>>) -> Callback {
     // The selector encodes the block as @? only. Its observed parameters
     // are CBL2CAPChannel * (nullable) and NSInteger status.
-    RcBlock::new(move |raw, status| {
-        tracing::debug!(psm, status, "openL2CAPChannel: completion");
+    RcBlock::new(move |raw: *mut NSObject, status| {
+        tracing::debug!(
+            psm,
+            status,
+            has_channel = !raw.is_null(),
+            "openL2CAPChannel: completion"
+        );
         let result = if status != 0 {
             Ok(OpenOutcome::Failed(Failure::Rejected(status)))
         } else {
             // SAFETY: The framework lends a nullable object for the callback.
-            unsafe { Retained::retain(raw) }
-                .ok_or_else(|| io::Error::other("missing Classic channel"))
-                .and_then(|channel| Channel::from_callback(channel, psm))
-                .map(OpenOutcome::Channel)
+            match unsafe { Retained::retain(raw) } {
+                Some(channel) => Channel::from_callback(channel, psm).map(OpenOutcome::Channel),
+                // CoreBluetooth maps unrecognized bluetoothd errors (including
+                // 454) to CBErrorUnknown (0), with no channel.
+                None => Ok(OpenOutcome::Failed(Failure::NoChannel)),
+            }
         };
         let _ = sender.try_send(result);
     })
@@ -620,10 +615,10 @@ mod tests {
         use super::super::setup::{Action, Setup};
         let mut setup = Setup::new();
         let action = setup.next(Event::Observed {
-            connected: false,
+            disconnected: true,
             published: false,
         });
-        assert_eq!(action, Action::Publish { connect: true });
+        assert_eq!(action, Action::Connect {});
 
         let peer = NSObject::new();
         let (sender, receiver) = mpsc::sync_channel(1);
@@ -657,6 +652,18 @@ mod tests {
         disconnect.call((Retained::as_ptr(&peer).cast_mut(), 719));
         let event = wait_for_publication(&receiver, || Ok(()), || panic!("disconnected"))?;
         assert!(matches!(event, Event::Failed(Failure::PeerDisconnected)));
+        Ok(())
+    }
+
+    #[test]
+    fn open_without_a_channel_reaches_setup() -> io::Result<()> {
+        let (sender, receiver) = mpsc::sync_channel(1);
+        let callback = open_callback(25, sender);
+        callback.call((std::ptr::null_mut(), 0));
+        let OpenOutcome::Failed(reason) = wait_for_open(&receiver, || Ok(()))? else {
+            panic!("nil is not a channel");
+        };
+        assert_eq!(reason, Failure::NoChannel);
         Ok(())
     }
 

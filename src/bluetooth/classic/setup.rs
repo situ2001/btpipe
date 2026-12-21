@@ -8,7 +8,8 @@ pub(super) struct Setup(StateMachine<Protocol>);
 #[derive(Clone, Copy, Debug)]
 pub(super) enum Event {
     Direct,
-    Observed { connected: bool, published: bool },
+    Observed { disconnected: bool, published: bool },
+    Disconnected,
     Published,
     Released,
     Failed(Failure),
@@ -19,6 +20,7 @@ pub(super) enum Failure {
     PeerDisconnected,
     Connect(isize),
     Rejected(isize),
+    NoChannel,
 }
 
 impl Failure {
@@ -27,6 +29,7 @@ impl Failure {
             Self::PeerDisconnected => "Bluetooth Classic peer is not connected".to_owned(),
             Self::Connect(status) => format!("CoreBluetooth connect peer, status {status}"),
             Self::Rejected(status) => format!("CoreBluetooth open PSM {psm}, status {status}"),
+            Self::NoChannel => format!("CoreBluetooth could not open PSM {psm}"),
         };
         io::Error::new(io::ErrorKind::NotConnected, message)
     }
@@ -55,20 +58,27 @@ impl Protocol {
     fn lookup(event: &Event) -> Outcome<Action> {
         match event {
             Event::Direct => Transition(Action::open(false)),
-            // Core Audio can still advertise A2DP after the ACL has gone away.
             Event::Observed {
-                published: true, ..
-            } => Transition(Action::release()),
-            Event::Observed {
-                connected: false, ..
-            } => Transition(Action::publish(true)),
-            Event::Observed { .. } => Transition(Action::open(true)),
+                disconnected: true,
+                published: false,
+            } => Transition(Action::connect()),
+            // A pre-existing ACL can drop after Core Audio unpublishes. An
+            // open in that window can finish on the next ACL without an owner.
+            Event::Observed { .. } => Transition(Action::disconnect()),
             _ => unreachable!("expected the initial peer state"),
         }
     }
 
-    #[state(local_storage("connect: bool"))]
-    fn publish(event: &Event) -> Outcome<Action> {
+    #[state]
+    fn disconnect(event: &Event) -> Outcome<Action> {
+        match event {
+            Event::Disconnected => Transition(Action::lookup()),
+            _ => unreachable!("expected the previous connection to close"),
+        }
+    }
+
+    #[state]
+    fn connect(event: &Event) -> Outcome<Action> {
         match event {
             Event::Published => Transition(Action::release()),
             Event::Failed(Failure::PeerDisconnected) => Transition(Action::lookup()),
@@ -87,13 +97,11 @@ impl Protocol {
 
     #[state]
     fn open(takeover: &mut bool, event: &Event) -> Outcome<Action> {
-        // System A2DP can already be opening PSM 25 before Core Audio publishes it.
         const PSM_BUSY: isize = 0x1c6;
         match event {
-            Event::Failed(Failure::Rejected(PSM_BUSY)) if *takeover => {
-                Transition(Action::publish(false))
-            }
-            Event::Failed(Failure::PeerDisconnected) if *takeover => Transition(Action::lookup()),
+            Event::Failed(
+                Failure::PeerDisconnected | Failure::Rejected(PSM_BUSY) | Failure::NoChannel,
+            ) if *takeover => Transition(Action::lookup()),
             Event::Failed(reason) => Transition(Action::fail(*reason)),
             _ => unreachable!("expected an unsuccessful open"),
         }
@@ -110,16 +118,12 @@ mod tests {
     use super::{Action, Event, Event::*, Failure::*, Setup};
 
     const COLD: Event = Observed {
-        connected: false,
-        published: false,
-    };
-    const ACL_ONLY: Event = Observed {
-        connected: true,
+        disconnected: true,
         published: false,
     };
 
     fn connect_and_open(setup: &mut Setup) {
-        assert_eq!(setup.next(COLD), Action::publish(true));
+        assert_eq!(setup.next(COLD), Action::connect());
         assert_eq!(setup.next(Published), Action::release());
         assert_eq!(setup.next(Released), Action::open(true));
     }
@@ -130,47 +134,39 @@ mod tests {
     }
 
     #[test]
-    fn published_device_is_released_even_if_the_acl_has_already_gone() {
-        for connected in [true, false] {
+    fn takeover_never_opens_on_the_previous_acl() {
+        // An existing A2DP route, an ACL alone, or a stale Core Audio route.
+        for (disconnected, published) in [(false, true), (false, false), (true, true)] {
             let mut setup = Setup::new();
             let device = Observed {
-                connected,
-                published: true,
+                disconnected,
+                published,
             };
-            assert_eq!(setup.next(device), Action::release());
-            assert_eq!(setup.next(Released), Action::open(true));
-            assert_eq!(setup.next(Failed(PeerDisconnected)), Action::lookup());
+            assert_eq!(setup.next(device), Action::disconnect());
+            assert_eq!(setup.next(Disconnected), Action::lookup());
             connect_and_open(&mut setup);
         }
     }
 
     #[test]
-    fn busy_psm_waits_for_system_a2dp_without_starting_another_connection() {
-        let mut setup = Setup::new();
-        assert_eq!(setup.next(ACL_ONLY), Action::open(true));
-        assert_eq!(setup.next(Failed(Rejected(454))), Action::publish(false));
-        assert_eq!(setup.next(Published), Action::release());
-        assert_eq!(setup.next(Released), Action::open(true));
-    }
-
-    #[test]
-    fn disconnect_while_waiting_for_system_a2dp_requires_a_fresh_peer() {
-        let mut setup = Setup::new();
-        assert_eq!(setup.next(ACL_ONLY), Action::open(true));
-        assert_eq!(setup.next(Failed(Rejected(454))), Action::publish(false));
-        assert_eq!(setup.next(Failed(PeerDisconnected)), Action::lookup());
-        connect_and_open(&mut setup);
+    fn interrupted_takeover_rechecks_the_peer_before_connecting_again() {
+        for reason in [PeerDisconnected, Rejected(454), NoChannel] {
+            let mut setup = Setup::new();
+            connect_and_open(&mut setup);
+            assert_eq!(setup.next(Failed(reason)), Action::lookup());
+            connect_and_open(&mut setup);
+        }
     }
 
     #[test]
     fn direct_open_never_takes_over_and_other_rejections_are_terminal() {
-        for reason in [PeerDisconnected, Rejected(454)] {
+        for reason in [PeerDisconnected, Rejected(454), NoChannel] {
             let mut setup = Setup::new();
             assert_eq!(setup.next(Direct), Action::open(false));
             assert_eq!(setup.next(Failed(reason)), Action::fail(reason));
         }
         let mut setup = Setup::new();
-        assert_eq!(setup.next(ACL_ONLY), Action::open(true));
+        connect_and_open(&mut setup);
         assert_eq!(setup.next(Failed(Rejected(1))), Action::fail(Rejected(1)));
     }
 }

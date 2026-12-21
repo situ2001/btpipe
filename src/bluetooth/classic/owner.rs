@@ -67,11 +67,11 @@ fn open_channel(
     loop {
         let mut peer = Peer::lookup(address, check_owner)?;
         let mut event = if takeover {
-            let connected = peer.connected()?;
+            let disconnected = peer.disconnected()?;
             let published = published()?;
-            tracing::debug!(psm, connected, published, "Classic takeover peer");
+            tracing::debug!(psm, disconnected, published, "Classic takeover peer");
             Event::Observed {
-                connected,
+                disconnected,
                 published,
             }
         } else {
@@ -88,9 +88,19 @@ fn open_channel(
                     tracing::debug!(psm, "Resetting Classic takeover with a fresh peer");
                     break;
                 }
-                Action::Publish { connect } => {
+                Action::Disconnect {} => {
+                    control.write_all(&[session::DISCONNECT])?;
+                    peer.cancel()?;
+                    wait_for_release(
+                        check_owner,
+                        || Ok(!peer.disconnected()? || published()?),
+                        || {},
+                    )?;
+                    Event::Disconnected
+                }
+                Action::Connect {} => {
                     control.write_all(&[session::PUBLISH])?;
-                    peer.wait_for_publication(connect, check_owner, published)?
+                    peer.connect_and_wait_for_publication(check_owner, published)?
                 }
                 Action::Release {} => {
                     control.write_all(&[session::RELEASE])?;
@@ -135,13 +145,13 @@ fn check_parent(control: &UnixStream) -> io::Result<()> {
 
 fn wait_for_release(
     check_owner: impl Fn() -> io::Result<()>,
-    published: impl Fn() -> io::Result<bool>,
+    mut pending: impl FnMut() -> io::Result<bool>,
     mut on_wait: impl FnMut(),
 ) -> io::Result<()> {
     // The parent owns one deadline across all setup actions and peer resets.
     loop {
         check_owner()?;
-        if !published()? {
+        if !pending()? {
             return Ok(());
         }
         on_wait();

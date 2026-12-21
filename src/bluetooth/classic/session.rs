@@ -26,6 +26,7 @@ use std::{
 
 // Both ends run the same executable. Progress tags identify which operation
 // was outstanding when the parent's channel-open deadline expired.
+pub(super) const DISCONNECT: u8 = b'D';
 pub(super) const PUBLISH: u8 = b'P';
 pub(super) const RELEASE: u8 = b'R';
 pub(super) const OPEN: u8 = b'L';
@@ -201,7 +202,13 @@ pub(super) fn receive(
     loop {
         let (tag, socket) = reader.retry(|| receive_tag(control))?;
         match tag {
-            PUBLISH => reader.timeout = "macOS did not publish the headset audio device",
+            DISCONNECT => {
+                reader.timeout =
+                    "previous Bluetooth connection did not close; try restarting the headset"
+            }
+            PUBLISH => {
+                reader.timeout = "macOS did not publish headset audio; try restarting the headset";
+            }
             RELEASE => reader.timeout = "macOS did not release the headset audio device",
             OPEN => reader.timeout = "Classic L2CAP channel open timed out",
             CHANNEL => {
@@ -350,7 +357,12 @@ mod tests {
 
     #[test]
     fn timeout_identifies_the_last_setup_stage() -> io::Result<()> {
-        for (stage, message) in [(PUBLISH, "publish"), (RELEASE, "release"), (OPEN, "L2CAP")] {
+        for (stage, message) in [
+            (DISCONNECT, "previous"),
+            (PUBLISH, "publish"),
+            (RELEASE, "release"),
+            (OPEN, "L2CAP"),
+        ] {
             let (control, mut owner) = UnixStream::pair()?;
             control.set_read_timeout(Some(Duration::from_millis(5)))?;
             owner.write_all(&[stage])?;
