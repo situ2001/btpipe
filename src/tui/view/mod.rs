@@ -51,7 +51,7 @@ pub(super) fn render(frame: &mut Frame, app: &mut App, registry: &Registry<Conte
         devices_area,
         &mut app.devices,
         app.active.as_ref(),
-        app.last_takeover.as_deref(),
+        app.settings.last_takeover(),
         devices_focused,
     );
     playback::render(frame, playback_area, app);

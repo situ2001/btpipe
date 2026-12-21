@@ -25,14 +25,9 @@ fn helper_dialog(status: Status, enable: bool) -> Option<Dialog> {
 }
 
 impl App {
-    fn set_pause_awdl(&mut self, enabled: bool) {
-        self.settings.pause_awdl = enabled;
-        self.preferences.set_pause_awdl(enabled);
-    }
-
     pub(super) fn toggle_pause_awdl(&mut self) {
-        if self.settings.pause_awdl {
-            self.set_pause_awdl(false);
+        if self.settings.pause_awdl() {
+            self.settings.set_pause_awdl(false);
         } else {
             self.open_awdl_manager(true);
         }
@@ -52,18 +47,18 @@ impl App {
             self.focus = Focus::Devices;
             self.dialog = Some(dialog);
         } else {
-            self.set_pause_awdl(true);
+            self.settings.set_pause_awdl(true);
         }
     }
 
     pub(super) fn finish_awdl(&mut self, action: Action, enable: bool) {
         if action == Action::Uninstall {
             self.awdl_status = Some(Status::NotInstalled);
-            self.set_pause_awdl(false);
+            self.settings.set_pause_awdl(false);
         } else {
             self.awdl_status = Some(Status::Ready);
             if enable {
-                self.set_pause_awdl(true);
+                self.settings.set_pause_awdl(true);
             }
         }
         self.set_notice(match action {

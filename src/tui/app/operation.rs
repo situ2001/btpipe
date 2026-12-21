@@ -92,8 +92,7 @@ impl App {
             self.trends = Trends::default();
         }
         if options.takeover {
-            self.preferences.remember_takeover(&address);
-            self.last_takeover = Some(address);
+            self.settings.remember_takeover(address);
         }
         self.active = Some(Active {
             operation,
@@ -167,13 +166,10 @@ impl App {
                     }
                     active.report(event);
                     if active.operation == Operation::Stream {
-                        let applied = active.options.stream;
-                        let address = active.device.normalized_address();
-                        self.settings.stream = applied;
-                        if save_profile && self.device_profiles.get(&address) != Some(&applied) {
-                            self.device_profiles.insert(address, applied);
-                            self.preferences.save_device_profiles(&self.device_profiles);
-                        }
+                        self.settings.apply_stream(
+                            active.options.stream,
+                            save_profile.then(|| active.device.normalized_address()),
+                        );
                     }
                 }
                 Ok(Some(Update::Event(Event::Probe { sinks, .. }))) => {

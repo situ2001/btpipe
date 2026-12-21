@@ -21,7 +21,6 @@ use super::{
 use crate::{
     audio::capture::Input,
     bluetooth::{Device, avdtp::Sink},
-    playback::StreamConfig,
     workarounds::awdl,
 };
 use std::{
@@ -33,7 +32,6 @@ use std::{
 pub(super) struct App {
     pub(super) devices: Devices,
     pub(super) trends: Trends,
-    pub(super) last_takeover: Option<String>,
     pub(super) active: Option<Active>,
     pub(super) dialog: Option<Dialog>,
     pub(super) settings_editor: Option<SettingsEditor>,
@@ -41,9 +39,7 @@ pub(super) struct App {
     pub(super) last_error: Option<String>,
     quit_deadline: Option<Instant>,
     focus: Focus,
-    settings: Settings,
-    device_profiles: HashMap<String, StreamConfig>,
-    preferences: Preferences,
+    pub(super) settings: Preferences,
     probes: HashMap<String, Vec<Sink>>,
     hal_status: Option<HalStatus>,
     awdl_status: Option<awdl::Status>,
@@ -67,45 +63,19 @@ pub(super) struct Menu {
     pub(super) selected: usize,
 }
 
-struct Settings {
-    input: Input,
-    stream: StreamConfig,
-    follow_rate: bool,
-    auto_output: bool,
-    reconnect: bool,
-    pause_awdl: bool,
-    takeover: bool,
-}
-
 impl App {
     pub(super) fn new() -> io::Result<Self> {
-        let preferences = Preferences::open()?;
-        let last_takeover = preferences.last_takeover();
-        let device_profiles = preferences.load_device_profiles();
-        let follow_rate = preferences.follow_source_rate();
-        let auto_output = preferences.auto_output();
         Ok(Self {
             devices: Devices::new()?,
             trends: Trends::default(),
             focus: Focus::Devices,
-            settings: Settings {
-                input: Input::Hal,
-                stream: StreamConfig::default(),
-                follow_rate,
-                auto_output,
-                reconnect: preferences.auto_reconnect(),
-                pause_awdl: preferences.pause_awdl(),
-                takeover: true,
-            },
-            device_profiles,
-            last_takeover,
+            settings: Preferences::open()?,
             active: None,
             dialog: None,
             settings_editor: None,
             notice: None,
             last_error: None,
             quit_deadline: None,
-            preferences,
             probes: HashMap::new(),
             hal_status: None,
             awdl_status: None,
@@ -125,7 +95,7 @@ impl App {
         let active_device = self.active.as_ref().map(|active| &active.device);
         if self.dialog.is_none() {
             self.devices
-                .tick(now, active_device, self.last_takeover.as_deref());
+                .tick(now, active_device, self.settings.last_takeover());
         }
         let tracked = active_device
             .or_else(|| self.devices.selected())
@@ -138,10 +108,10 @@ impl App {
             takeover: self.settings.takeover,
             input: self.settings.input,
             stream: self.resolved_stream_settings().0,
-            follow_rate: self.settings.follow_rate,
-            auto_output: self.settings.auto_output,
-            reconnect: self.settings.reconnect,
-            pause_awdl: self.settings.pause_awdl,
+            follow_rate: self.settings.follow_rate(),
+            auto_output: self.settings.auto_output(),
+            reconnect: self.settings.reconnect(),
+            pause_awdl: self.settings.pause_awdl(),
         }
     }
 
@@ -268,7 +238,7 @@ impl App {
                 },
                 MenuItem {
                     label: "Auto output",
-                    value: Some(if self.settings.auto_output {
+                    value: Some(if self.settings.auto_output() {
                         "On"
                     } else {
                         "Off"
@@ -277,12 +247,16 @@ impl App {
                 },
                 MenuItem {
                     label: "Auto reconnect",
-                    value: Some(if self.settings.reconnect { "On" } else { "Off" }),
+                    value: Some(if self.settings.reconnect() {
+                        "On"
+                    } else {
+                        "Off"
+                    }),
                     action: Action::ToggleAutoReconnect,
                 },
                 MenuItem {
                     label: "Follow source rate",
-                    value: Some(if self.settings.follow_rate {
+                    value: Some(if self.settings.follow_rate() {
                         "On"
                     } else {
                         "Off"
@@ -296,7 +270,7 @@ impl App {
                 },
                 MenuItem {
                     label: "Pause AWDL",
-                    value: Some(if self.settings.pause_awdl {
+                    value: Some(if self.settings.pause_awdl() {
                         "On"
                     } else {
                         "Off"
@@ -392,19 +366,9 @@ impl App {
             Action::TestTone => self.start(Operation::Test),
             Action::RefreshDevices => self.devices.refresh_now(),
             Action::OpenSettings => self.open_settings(),
-            Action::ToggleAutoOutput => {
-                self.settings.auto_output = !self.settings.auto_output;
-                self.preferences.set_auto_output(self.settings.auto_output);
-            }
-            Action::ToggleAutoReconnect => {
-                self.settings.reconnect = !self.settings.reconnect;
-                self.preferences.set_auto_reconnect(self.settings.reconnect);
-            }
-            Action::ToggleFollowRate => {
-                self.settings.follow_rate = !self.settings.follow_rate;
-                self.preferences
-                    .set_follow_source_rate(self.settings.follow_rate);
-            }
+            Action::ToggleAutoOutput => self.settings.toggle_auto_output(),
+            Action::ToggleAutoReconnect => self.settings.toggle_reconnect(),
+            Action::ToggleFollowRate => self.settings.toggle_follow_rate(),
             Action::ToggleTakeover => {
                 self.settings.takeover = !self.settings.takeover;
             }

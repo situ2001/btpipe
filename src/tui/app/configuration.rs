@@ -69,15 +69,8 @@ impl App {
             }
             None => (SampleRate::OPTIONS.to_vec(), ChannelMode::OPTIONS.to_vec()),
         };
-        let mut config = self
-            .devices
-            .selected()
-            .and_then(|device| {
-                self.device_profiles
-                    .get(&device.normalized_address())
-                    .copied()
-            })
-            .unwrap_or(self.settings.stream);
+        let address = self.devices.selected().map(Device::normalized_address);
+        let mut config = self.settings.stream_for(address.as_deref());
         if !rates.is_empty() && !rates.contains(&config.sample_rate) {
             config.sample_rate = if rates.contains(&SampleRate::Hz48000) {
                 SampleRate::Hz48000
@@ -100,16 +93,8 @@ impl App {
         }
         let slider = editor.focus;
         let draft = editor.draft;
-        slider.copy_value(draft, &mut self.settings.stream);
-        let Some(address) = self.devices.selected().map(Device::normalized_address) else {
-            return;
-        };
-        let profile = self
-            .device_profiles
-            .entry(address)
-            .or_insert(self.settings.stream);
-        slider.copy_value(draft, profile);
-        self.preferences.save_device_profiles(&self.device_profiles);
+        let address = self.devices.selected().map(Device::normalized_address);
+        self.settings.adjust(address, slider, draft);
     }
 
     pub(in crate::tui) fn settings_preview(&self) -> SettingsEditor {
