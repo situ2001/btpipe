@@ -29,21 +29,15 @@ The Homebrew bottle includes `btpipe` and the **btpipe Output** Core Audio HAL d
 
 ## Usage
 
-Run `btpipe` to open the interactive TUI:
+Run `btpipe` to open the TUI.
 
 1. Select a headset with **↑/↓** and press **Enter** to start or stop streaming.
-2. When starting a HAL stream for the first time (or after an upgrade), `btpipe` prompts to install or update the **btpipe Output** driver (requires macOS administrator authorization and briefly restarts Core Audio). To stream without administrator access or the HAL driver, choose **Use Process Tap instead**.
-3. Press **Tab** to move between **Devices**, **Playback** settings (**↑/↓** select, **←/→** adjust, **Enter** apply live), and **More actions** (probe LDAC capabilities, play a test tone, change the input, auto-output, rate-follow and takeover settings, manage the HAL driver).
+2. If prompted, install or update **btpipe Output** (requires administrator access and briefly restarts Core Audio), or choose **Use Process Tap instead**.
+3. Press **Tab** to switch between **Devices**, **Playback** and **More actions**. In **Playback**, use **↑/↓** to select a setting, **←/→** to adjust it and **Enter** to apply.
 
 Grant Bluetooth access if macOS prompts (and System Audio Recording access when using Process Tap). When **Auto output** is off, select **btpipe Output** in System Settings → Sound or in your player.
 
-### Optional AWDL suppression
-
-If audio stutters, press **?** to adjust the bitrate or try **Pause AWDL** during playback. Pausing AWDL may help when peer-to-peer Wi-Fi interferes with LDAC. You can also turn it on under **More actions → Pause AWDL** while idle. The first use prompts for administrator access to install a system-wide helper. This setting defaults to off. For a single CLI session, use `btpipe stream --pause-awdl 'Your headset'` or `btpipe test --pause-awdl 'Your headset'` with the helper installed.
-
-During active playback, btpipe brings down `awdl0` and `nan0`, which can interrupt AirDrop, AirPlay and Sidecar. The helper restores the interfaces when playback pauses, stops or crashes.
-
-`launchd` starts the helper on demand. The helper exits 15 seconds after the last client disconnects. Any local user can request suppression while the helper is installed. Manage it under **More actions → AWDL helper**.
+**Audio stuttering?** Press **?** to lower the bitrate or try **Pause AWDL** (off by default). Pausing AWDL can reduce Wi-Fi interference but may interrupt AirDrop, AirPlay and Sidecar during playback. The helper requires administrator access to install and lets any local user pause AWDL.
 
 ## How it works
 
@@ -54,13 +48,13 @@ macOS audio (Core Audio HAL or Process Tap)
   → paired LDAC headset
 ```
 
-`btpipe` captures system PCM audio, encodes it in userspace with AOSP `libldac`, and opens AVDTP signaling and L2CAP media channels directly through macOS Bluetooth APIs (with optional takeover to release the system's existing A2DP connection). Because everything runs in userspace without patching system Bluetooth daemons, System Integrity Protection (SIP) stays enabled.
+**More actions → Takeover** lets btpipe release the headset's existing macOS A2DP connection before streaming.
 
 ## Uninstall
 
 1. Stop streaming. If you installed the AWDL helper, choose **More actions → AWDL helper → Uninstall**.
 2. If you installed the HAL driver, choose **More actions → HAL driver → Uninstall driver** and authorize the Core Audio restart.
-3. Remove `btpipe` with `brew uninstall btpipe`.
+3. Run `brew uninstall btpipe`.
 
 ## Development & license
 
