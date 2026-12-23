@@ -1,15 +1,15 @@
 use super::{
     super::{
-        Backend, Device, REQUEST_TIMEOUT,
-        classic_xpc::{self, Role},
-        public::PublicChannel,
+        Device, REQUEST_TIMEOUT,
+        classic::{self, Role, SignalWrite},
     },
-    signaling::{ClassicSignaling, PublicSocket, Signaling},
+    endpoint::{Change, Endpoint},
+    signaling::{ClassicSignaling, Signaling},
     stream::Media,
     wire::{
-        ABORT, BAD_STATE, CLOSE, DISCOVER, GET_CAPABILITIES, OPEN, SET_CONFIGURATION, START,
-        SUSPEND, Sink, configuration, discovered_sinks, ldac_capabilities, parse_delay_report,
-        peer_reply,
+        ABORT, BAD_STATE, CLOSE, Configuration, DISCOVER, GET_ALL_CAPABILITIES, GET_CAPABILITIES,
+        OPEN, PeerAction, SET_CONFIGURATION, START, SUSPEND, Sink, configuration, discovered_sinks,
+        parse_delay_report, peer_reply,
     },
 };
 use crate::{
@@ -44,27 +44,12 @@ impl std::error::Error for Rejection {}
 
 pub(crate) struct Session {
     state: State,
-    channel: Connection,
-}
-
-enum Connection {
-    Public(PublicSocket),
-    ClassicXpc(ClassicSignaling),
-}
-
-impl Connection {
-    fn signaling(&mut self) -> &mut dyn Signaling {
-        match self {
-            Self::Public(channel) => channel,
-            Self::ClassicXpc(channel) => channel,
-        }
-    }
+    channel: ClassicSignaling,
 }
 
 pub(super) struct State {
     label: u8,
-    endpoint: Option<Endpoint>,
-    release_pending: Option<u8>,
+    endpoint: Endpoint,
     pending_delay_tenths_ms: Option<u16>,
     // Finish this reply before accepting another peer command.
     pending_reply: Option<Vec<u8>>,
@@ -72,37 +57,30 @@ pub(super) struct State {
     packet: Vec<u8>,
 }
 
-#[derive(Clone, Copy)]
-struct Endpoint {
-    seid: u8,
-    rate: SampleRate,
-    channel_mode: ChannelMode,
-    open: bool,
+struct SignalPacket {
+    header: u8,
+    signal: u8,
+    length: usize,
+}
+
+impl SignalPacket {
+    fn is_command(&self) -> bool {
+        self.header & 3 == 0
+    }
 }
 
 impl Session {
-    pub(crate) fn connect(device: &Device, backend: Backend) -> io::Result<Self> {
-        let channel = match backend {
-            Backend::Public => PublicChannel::open(&device.address, AVDTP_PSM, true, LINK_WAIT)
-                .map(|(channel, mtu)| Connection::Public(PublicSocket::new(channel, mtu))),
-            Backend::ClassicXpc { takeover } => {
-                let address = device.classic_address()?;
-                classic_xpc::Channel::open(
-                    &address,
-                    AVDTP_PSM,
-                    Role::Signaling { takeover },
-                    LINK_WAIT,
-                )
-                .map(|(channel, mtu)| Connection::ClassicXpc(ClassicSignaling::new(channel, mtu)))
-            }
-        }
-        .map_err(|error| channel_error("signaling", &error))?;
+    pub(crate) fn connect(device: &Device, takeover: bool) -> io::Result<Self> {
+        let address = device.classic_address()?;
+        let (channel, mtu) =
+            classic::Channel::open(&address, AVDTP_PSM, Role::Signaling { takeover }, LINK_WAIT)
+                .map_err(|error| channel_error("signaling", &error))?;
+        let channel = ClassicSignaling::new(channel, mtu);
         Ok(Self {
             channel,
             state: State {
                 label: 0,
-                endpoint: None,
-                release_pending: None,
+                endpoint: Endpoint::new(),
                 pending_delay_tenths_ms: None,
                 pending_reply: None,
                 packet: vec![0; usize::from(u16::MAX)],
@@ -111,17 +89,14 @@ impl Session {
     }
 
     pub(crate) fn sinks(&mut self) -> io::Result<Vec<Sink>> {
-        let channel = self.channel.signaling();
+        let channel = &mut self.channel;
         let discovery = self.state.request(channel, DISCOVER, &[])?;
         discovered_sinks(&discovery)?
             .map(|(seid, busy)| {
                 stream_wake::check_stop()?;
-                let caps = self.state.request(channel, GET_CAPABILITIES, &[seid])?;
-                Ok(Sink {
-                    seid,
-                    busy,
-                    ldac: ldac_capabilities(&caps)?,
-                })
+                let caps =
+                    sink_capabilities(|signal| self.state.request(channel, signal, &[seid]))?;
+                Sink::from_capabilities(seid, busy, &caps)
             })
             .collect()
     }
@@ -135,57 +110,51 @@ impl Session {
         stream: impl FnOnce(&mut Media<'_>) -> io::Result<T>,
     ) -> io::Result<T> {
         let state = &mut self.state;
-        let signaling = self.channel.signaling();
-        configure_endpoint(
-            state.release_pending,
-            sink.seid,
+        let signaling = &mut self.channel;
+        let config = Configuration {
             rate,
             channel_mode,
+            delay_reporting: sink.delay_reporting,
+        };
+        configure_endpoint(
+            state.endpoint.release_pending(),
+            sink.seid,
+            config,
             |signal, body, deadline| state.request_until(signaling, signal, body, deadline),
         )?;
-        state.release_pending = None;
-        state.endpoint = Some(Endpoint {
-            seid: sink.seid,
-            rate,
-            channel_mode,
-            open: false,
-        });
+        state.endpoint.apply(Change::Configured(sink.seid, config));
 
-        if let Err(error) =
-            stream_wake::check_stop().and_then(|()| state.request(signaling, OPEN, &[sink.seid]))
-        {
-            return after_teardown(Err(error), state.finish_endpoint(signaling));
+        if let Err(error) = state.open(signaling) {
+            return state.finish(signaling, Err(error));
         }
-        state.endpoint = Some(Endpoint {
-            seid: sink.seid,
-            rate,
-            channel_mode,
-            open: true,
-        });
 
-        let media = match &mut self.channel {
-            Connection::Public(signal) => {
-                PublicChannel::open(&device.address, AVDTP_PSM, false, LINK_WAIT)
-                    .map(|(media, mtu)| Media::public(state, signal, media, mtu))
-                    .map_err(|error| channel_error("media", &error))
-            }
-            Connection::ClassicXpc(signal) => device.classic_address().and_then(|address| {
-                classic_xpc::Channel::open(&address, AVDTP_PSM, Role::Media, LINK_WAIT)
-                    .map(|(media, mtu)| Media::classic(state, signal, media, mtu))
-                    .map_err(|error| channel_error("media", &error))
-            }),
-        };
+        let media = device.classic_address().and_then(|address| {
+            classic::Channel::open(&address, AVDTP_PSM, Role::Media, LINK_WAIT)
+                .map(|(media, mtu)| Media::new(state, signaling, media, mtu))
+                .map_err(|error| channel_error("media", &error))
+        });
         match media {
             Ok(mut media) => {
                 let result = stream(&mut media);
                 // CLOSE starts transport release. Keep the media socket alive
                 // until the peer has replied to this request.
-                after_teardown(result, media.finish_endpoint())
+                media.finish(result)
             }
-            Err(error) => {
-                after_teardown(Err(error), state.finish_endpoint(self.channel.signaling()))
-            }
+            Err(error) => state.finish(&mut self.channel, Err(error)),
         }
+    }
+}
+
+fn is_rejection(error: &io::Error) -> bool {
+    error
+        .get_ref()
+        .is_some_and(|source| source.is::<Rejection>())
+}
+
+fn sink_capabilities(mut request: impl FnMut(u8) -> io::Result<Vec<u8>>) -> io::Result<Vec<u8>> {
+    match request(GET_ALL_CAPABILITIES) {
+        Err(error) if is_rejection(&error) => request(GET_CAPABILITIES),
+        result => result,
     }
 }
 
@@ -193,46 +162,113 @@ fn channel_error(kind: &str, error: &io::Error) -> io::Error {
     io::Error::new(error.kind(), format!("open AVDTP {kind} channel: {error}"))
 }
 
-fn after_teardown<T>(result: io::Result<T>, teardown: io::Result<()>) -> io::Result<T> {
-    if result.is_err()
-        && let Err(error) = &teardown
-    {
-        tracing::warn!(%error, "AVDTP teardown also failed");
-    }
-    result.and_then(|value| teardown.map(|()| value))
-}
-
 impl State {
+    // Media and signaling use separate channels. Only a terminal error on
+    // signaling itself prevents us from releasing the remote endpoint.
+    fn signaling_io<T>(&mut self, result: io::Result<T>) -> io::Result<T> {
+        result.inspect_err(|error| {
+            if crate::bluetooth::errors::signaling_closed(error) {
+                self.endpoint.apply(Change::Released);
+                self.pending_reply = None;
+                self.pending_delay_tenths_ms = None;
+            }
+        })
+    }
+
+    pub(super) fn finish<T>(
+        &mut self,
+        channel: &mut dyn Signaling,
+        result: io::Result<T>,
+    ) -> io::Result<T> {
+        let teardown = self.finish_endpoint(channel);
+        if result.is_err()
+            && let Err(error) = &teardown
+        {
+            tracing::warn!(%error, "AVDTP teardown also failed");
+        }
+        result.and_then(|value| teardown.map(|()| value))
+    }
+
+    fn open(&mut self, channel: &mut dyn Signaling) -> io::Result<()> {
+        let (seid, config) = self.endpoint.open_target();
+        stream_wake::check_stop()?;
+        self.pending_delay_tenths_ms = None;
+        // AVDTP 1.3 §8.19.1 places the initial report before OPEN. Keep
+        // servicing peer commands until it arrives or the request window ends.
+        if config.delay_reporting {
+            let deadline = Instant::now() + REQUEST_TIMEOUT;
+            while self.pending_delay_tenths_ms.is_none() {
+                let Some(packet) = self.receive_until(channel, deadline)? else {
+                    break;
+                };
+                if packet.is_command() {
+                    self.answer(packet, |reply| {
+                        channel.send(reply, SignalWrite::Normal).map(|()| true)
+                    })?;
+                }
+                stream_wake::check_stop()?;
+            }
+        }
+        self.request(channel, OPEN, &[seid])?;
+        self.endpoint.apply(Change::Opened);
+        Ok(())
+    }
+
     pub(super) fn take_delay_report(&mut self) -> Option<u16> {
         self.pending_delay_tenths_ms.take()
     }
 
-    pub(super) fn start(&mut self, channel: &mut dyn Signaling) -> io::Result<()> {
-        let Some(Endpoint {
-            seid, open: true, ..
-        }) = self.endpoint
-        else {
-            panic!("AVDTP START requires an open endpoint");
+    pub(super) fn is_suspended(&self) -> bool {
+        self.endpoint.is_suspended()
+    }
+
+    pub(super) fn resume(&mut self, channel: &mut dyn Signaling) -> io::Result<()> {
+        let Some(seid) = self.endpoint.start_target() else {
+            return Ok(());
         };
         stream_wake::check_stop()?;
         self.request(channel, START, &[seid])?;
+        self.endpoint.apply(Change::Started);
         Ok(())
     }
 
-    pub(super) fn finish_endpoint(&mut self, channel: &mut dyn Signaling) -> io::Result<()> {
+    pub(super) fn suspend(&mut self, channel: &mut dyn Signaling) -> io::Result<()> {
+        let Some(seid) = self.endpoint.suspend_target() else {
+            return Ok(());
+        };
+        stream_wake::check_stop()?;
+        match self.request(channel, SUSPEND, &[seid]) {
+            Ok(_) => self.endpoint.apply(Change::Suspended),
+            Err(error) if is_rejection(&error) => {
+                tracing::warn!(%error, "Disabling idle SUSPEND for this stream");
+                self.endpoint.apply(Change::SuspendRejected);
+            }
+            Err(error) => return Err(error),
+        }
+        Ok(())
+    }
+
+    fn finish_endpoint(&mut self, channel: &mut dyn Signaling) -> io::Result<()> {
         self.pending_delay_tenths_ms = None;
-        let Some(endpoint) = self.endpoint else {
+        let Some((signal, seid)) = self.endpoint.teardown() else {
             return self
-                .flush_reply(|reply| channel.send(reply).map(|()| true))
+                .flush_reply(|reply| channel.send(reply, SignalWrite::Teardown).map(|()| true))
                 .map(|_| ());
         };
-        let signal = if endpoint.open { CLOSE } else { ABORT };
-        let result = self.request(channel, signal, &[endpoint.seid]);
-        self.endpoint = None;
-        if signal == CLOSE && result.is_ok() {
-            self.release_pending = Some(endpoint.seid);
+        let result = self.request(channel, signal, &[seid]);
+        self.endpoint.apply(if result.is_ok() && signal == CLOSE {
+            Change::Closed
+        } else {
+            Change::Released
+        });
+        match result {
+            Ok(_) => Ok(()),
+            // Shutdown may interrupt the acknowledgment after the command went out.
+            Err(error) if error.kind() == io::ErrorKind::Interrupted && stream_wake::stopping() => {
+                Ok(())
+            }
+            Err(error) => Err(error),
         }
-        result.map(|_| ())
     }
 
     pub(super) fn has_pending_reply(&self) -> bool {
@@ -245,10 +281,10 @@ impl State {
     ) -> io::Result<()> {
         if self.has_pending_reply() {
             self.flush_reply(|reply| channel.try_send(reply))?;
-        } else if let Some((header, signal, length)) = self.receive(channel, Duration::ZERO)?
-            && header & 3 == 0
+        } else if let Some(packet) = self.receive(channel, Duration::ZERO)?
+            && packet.is_command()
         {
-            self.answer(header, signal, length, |reply| channel.try_send(reply))?;
+            self.answer(packet, |reply| channel.try_send(reply))?;
         }
         Ok(())
     }
@@ -259,7 +295,7 @@ impl State {
         deadline: Instant,
     ) -> io::Result<()> {
         if Instant::now() >= deadline
-            || !self.flush_reply(|reply| channel.send(reply).map(|()| true))?
+            || !self.flush_reply(|reply| channel.send(reply, SignalWrite::Normal).map(|()| true))?
         {
             return Ok(());
         }
@@ -268,12 +304,12 @@ impl State {
             if remaining.is_zero() {
                 return Ok(());
             }
-            let Some((header, signal, length)) = self.receive(channel, remaining)? else {
+            let Some(packet) = self.receive(channel, remaining)? else {
                 return Ok(());
             };
-            if header & 3 == 0
-                && !self.answer(header, signal, length, |reply| {
-                    channel.send(reply).map(|()| true)
+            if packet.is_command()
+                && !self.answer(packet, |reply| {
+                    channel.send(reply, SignalWrite::Normal).map(|()| true)
                 })?
             {
                 return Ok(());
@@ -297,24 +333,34 @@ impl State {
         body: &[u8],
         deadline: Option<Instant>,
     ) -> io::Result<Vec<u8>> {
-        self.flush_reply(|reply| channel.send(reply).map(|()| true))?;
+        let mode = if matches!(signal, CLOSE | ABORT) {
+            SignalWrite::Teardown
+        } else {
+            SignalWrite::Normal
+        };
+        self.flush_reply(|reply| channel.send(reply, mode).map(|()| true))?;
         let label = self.label;
         self.label = (label + 1) & 0x0f;
         let mut command = vec![label << 4, signal];
         command.extend_from_slice(body);
         tracing::debug!(label, signal, "AVDTP request");
-        channel.send(&command)?;
+        self.signaling_io(channel.send(&command, mode))?;
 
         let deadline = deadline.unwrap_or_else(|| Instant::now() + REQUEST_TIMEOUT);
-        while let Some((header, received_signal, length)) = self.receive_until(channel, deadline)? {
-            if header & 3 == 0 {
-                self.answer(header, received_signal, length, |reply| {
-                    channel.send(reply).map(|()| true)
+        while let Some(packet) = self.receive_until(channel, deadline)? {
+            if packet.is_command() {
+                self.answer(packet, |reply| {
+                    channel.send(reply, SignalWrite::Normal).map(|()| true)
                 })?;
-            } else if header >> 4 == label && received_signal == signal {
-                let payload = &self.packet[2..length];
-                tracing::debug!(label, signal, accepted = header & 3 == 2, "AVDTP response");
-                if header & 3 == 2 {
+            } else if packet.header >> 4 == label && packet.signal == signal {
+                let payload = &self.packet[2..packet.length];
+                tracing::debug!(
+                    label,
+                    signal,
+                    accepted = packet.header & 3 == 2,
+                    "AVDTP response"
+                );
+                if packet.header & 3 == 2 {
                     return Ok(payload.to_vec());
                 }
                 return Err(io::Error::other(Rejection {
@@ -322,6 +368,7 @@ impl State {
                     payload: payload.to_vec(),
                 }));
             }
+            stream_wake::check_stop()?;
         }
         Err(io::Error::new(
             io::ErrorKind::TimedOut,
@@ -333,7 +380,7 @@ impl State {
         &mut self,
         channel: &mut dyn Signaling,
         deadline: Instant,
-    ) -> io::Result<Option<(u8, u8, usize)>> {
+    ) -> io::Result<Option<SignalPacket>> {
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
             return Ok(None);
@@ -345,8 +392,9 @@ impl State {
         &mut self,
         channel: &mut dyn Signaling,
         timeout: Duration,
-    ) -> io::Result<Option<(u8, u8, usize)>> {
-        let Some(length) = channel.receive(&mut self.packet, timeout)? else {
+    ) -> io::Result<Option<SignalPacket>> {
+        let received = channel.receive(&mut self.packet, timeout);
+        let Some(length) = self.signaling_io(received)? else {
             return Ok(None);
         };
         if length < 2 {
@@ -358,40 +406,45 @@ impl State {
                 "this prototype does not handle fragmented AVDTP signaling",
             ));
         }
-        Ok(Some((header, self.packet[1] & 0x3f, length)))
+        Ok(Some(SignalPacket {
+            header,
+            signal: self.packet[1] & 0x3f,
+            length,
+        }))
     }
 
     fn answer(
         &mut self,
-        header: u8,
-        signal: u8,
-        length: usize,
+        SignalPacket {
+            header,
+            signal,
+            length,
+        }: SignalPacket,
         send: impl FnOnce(&[u8]) -> io::Result<bool>,
     ) -> io::Result<bool> {
         let body = &self.packet[2..length];
-        if self.endpoint.is_some()
+        let config = self.endpoint.configuration();
+        if config.is_some()
             && let Some(tenths) = parse_delay_report(signal, body)
         {
             self.pending_delay_tenths_ms = Some(tenths);
             tracing::debug!(delay_tenths_ms = tenths, "AVDTP delay report");
         }
-        let (response, stopped) = peer_reply(
-            header,
-            signal,
-            body,
-            self.endpoint
-                .map(|endpoint| (endpoint.rate, endpoint.channel_mode)),
-        );
-        tracing::debug!(label = header >> 4, signal, stopped, "AVDTP peer command");
-        if stopped && signal != SUSPEND {
-            self.endpoint = None;
+        let (response, action) = peer_reply(header, signal, body, config, self.endpoint.is_open());
+        tracing::debug!(label = header >> 4, signal, ?action, "AVDTP peer command");
+        match action {
+            PeerAction::Start => self.endpoint.apply(Change::Started),
+            PeerAction::Suspend => self.endpoint.apply(Change::Suspended),
+            PeerAction::Release => self.endpoint.apply(Change::Released),
+            PeerAction::Unchanged => {}
         }
         self.pending_reply = Some(response);
         let written = self.flush_reply(send)?;
-        if stopped {
-            return Err(io::Error::other(format!(
-                "headset stopped the stream ({signal:#04x})"
-            )));
+        if action == PeerAction::Release {
+            return Err(io::Error::new(
+                io::ErrorKind::ConnectionAborted,
+                format!("headset stopped the stream ({signal:#04x})"),
+            ));
         }
         Ok(written)
     }
@@ -401,7 +454,7 @@ impl State {
             return Ok(true);
         };
         let started = tracing::enabled!(tracing::Level::TRACE).then(Instant::now);
-        let result = send(response);
+        let result = self.signaling_io(send(response));
         if let Some(started) = started {
             tracing::trace!(
                 elapsed_us = started.elapsed().as_micros(),
@@ -420,8 +473,7 @@ impl State {
 fn configure_endpoint(
     previous_seid: Option<u8>,
     seid: u8,
-    rate: SampleRate,
-    channel_mode: ChannelMode,
+    config: Configuration,
     mut request: impl FnMut(u8, &[u8], Option<Instant>) -> io::Result<Vec<u8>>,
 ) -> io::Result<()> {
     if let Some(previous) = previous_seid {
@@ -466,11 +518,14 @@ fn configure_endpoint(
         }
     }
     stream_wake::check_stop()?;
-    request(
-        SET_CONFIGURATION,
-        &configuration(seid, rate, channel_mode),
-        None,
-    )?;
+    if let Err(error) = request(SET_CONFIGURATION, &configuration(seid, config), None) {
+        // The sink may have accepted SET_CONFIGURATION before we stopped
+        // waiting for its reply. No local endpoint exists yet to tear down.
+        if error.kind() == io::ErrorKind::Interrupted {
+            let _ = request(ABORT, &[seid], None);
+        }
+        return Err(error);
+    }
     Ok(())
 }
 
@@ -482,6 +537,232 @@ fn configure_endpoint(
 mod tests {
     use super::*;
     use crate::bluetooth::avdtp::wire::LOCAL_SEID;
+    use std::{cell::RefCell, collections::VecDeque, io::ErrorKind};
+
+    const REMOTE_SEID: u8 = 8;
+
+    #[derive(Default)]
+    struct Peer {
+        sent: RefCell<Vec<Vec<u8>>>,
+        writes: RefCell<Vec<SignalWrite>>,
+        incoming: VecDeque<io::Result<Vec<u8>>>,
+    }
+
+    impl Signaling for Peer {
+        fn send(&self, packet: &[u8], mode: SignalWrite) -> io::Result<()> {
+            self.writes.borrow_mut().push(mode);
+            self.sent.borrow_mut().push(packet.to_vec());
+            Ok(())
+        }
+
+        fn receive(&mut self, buffer: &mut [u8], timeout: Duration) -> io::Result<Option<usize>> {
+            assert!(timeout <= REQUEST_TIMEOUT);
+            let Some(packet) = self.incoming.pop_front().transpose()? else {
+                return Ok(None);
+            };
+            buffer[..packet.len()].copy_from_slice(&packet);
+            Ok(Some(packet.len()))
+        }
+    }
+
+    fn configured(open: bool, delay_reporting: bool) -> State {
+        let mut endpoint = Endpoint::new();
+        endpoint.apply(Change::Configured(
+            REMOTE_SEID,
+            Configuration {
+                rate: SampleRate::Hz48000,
+                channel_mode: ChannelMode::Stereo,
+                delay_reporting,
+            },
+        ));
+        if open {
+            endpoint.apply(Change::Opened);
+        }
+        State {
+            label: 0,
+            endpoint,
+            pending_delay_tenths_ms: None,
+            pending_reply: None,
+            packet: vec![0; 64],
+        }
+    }
+
+    fn streaming() -> State {
+        let mut state = configured(true, false);
+        state.endpoint.apply(Change::Started);
+        state
+    }
+
+    #[test]
+    fn teardown_drains_pending_reply_before_close_or_abort() -> io::Result<()> {
+        for (open, signal) in [(true, CLOSE), (false, ABORT)] {
+            let mut state = configured(open, true);
+            let mut peer = Peer::default();
+            state.pending_reply = Some(vec![0x42, 0x0d]);
+            peer.incoming.push_back(Ok(vec![2, signal]));
+            state.finish(&mut peer, Ok(()))?;
+            assert_eq!(
+                peer.sent.into_inner(),
+                [vec![0x42, 0x0d], vec![0, signal, REMOTE_SEID]]
+            );
+            assert_eq!(peer.writes.into_inner(), [SignalWrite::Teardown; 2]);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn media_errors_still_close_over_live_signaling() {
+        for kind in [
+            ErrorKind::TimedOut,
+            ErrorKind::WouldBlock,
+            ErrorKind::BrokenPipe,
+        ] {
+            let mut state = configured(true, false);
+            let mut peer = Peer::default();
+            peer.incoming.push_back(Ok(vec![2, CLOSE]));
+            let result = state.finish::<()>(&mut peer, Err(kind.into()));
+            assert_eq!(result.unwrap_err().kind(), kind);
+            assert_eq!(peer.sent.into_inner(), [vec![0, CLOSE, 8]]);
+        }
+    }
+
+    #[test]
+    fn signaling_timeout_releases_endpoint_but_eof_ends_signaling() {
+        for (kind, cleanup) in [
+            (ErrorKind::TimedOut, true),
+            (ErrorKind::UnexpectedEof, false),
+        ] {
+            let mut state = configured(true, false);
+            let mut peer = Peer::default();
+            peer.incoming.push_back(Err(kind.into()));
+            peer.incoming.push_back(Ok(vec![0x12, CLOSE]));
+            let started = state.resume(&mut peer);
+            assert_eq!(state.finish(&mut peer, started).unwrap_err().kind(), kind);
+            let mut expected = vec![vec![0, START, 8]];
+            if cleanup {
+                expected.push(vec![0x10, CLOSE, 8]);
+            }
+            assert_eq!(peer.sent.into_inner(), expected);
+        }
+    }
+
+    #[test]
+    fn open_timeout_aborts_configured_endpoint() {
+        let mut state = configured(false, false);
+        let mut peer = Peer::default();
+        let opened = state.open(&mut peer);
+        peer.incoming.push_back(Ok(vec![0x12, ABORT]));
+        assert_eq!(
+            state.finish(&mut peer, opened).unwrap_err().kind(),
+            ErrorKind::TimedOut
+        );
+        assert_eq!(
+            peer.sent.into_inner(),
+            [vec![0, OPEN, 8], vec![0x10, ABORT, 8]]
+        );
+    }
+
+    #[test]
+    fn acknowledges_initial_delay_before_open() -> io::Result<()> {
+        let mut state = configured(false, true);
+        let mut peer = Peer::default();
+        peer.incoming
+            .push_back(Ok(vec![0x40, 0x0d, LOCAL_SEID, 1, 44]));
+        peer.incoming.push_back(Ok(vec![2, OPEN]));
+        state.open(&mut peer)?;
+        assert_eq!(peer.sent.into_inner(), [vec![0x42, 0x0d], vec![0, OPEN, 8]]);
+        assert_eq!(state.take_delay_report(), Some(300));
+        Ok(())
+    }
+
+    #[test]
+    fn suspend_and_resume_reuse_the_open_endpoint() -> io::Result<()> {
+        let mut state = streaming();
+        let mut peer = Peer::default();
+        peer.incoming
+            .extend([Ok(vec![0x02, SUSPEND]), Ok(vec![0x12, START])]);
+        state.suspend(&mut peer)?;
+        assert!(state.is_suspended());
+        state.suspend(&mut peer)?;
+        state.resume(&mut peer)?;
+        assert!(!state.is_suspended());
+        state.resume(&mut peer)?;
+        assert_eq!(
+            peer.sent.into_inner(),
+            [[0, 0x09, REMOTE_SEID], [0x10, 0x07, REMOTE_SEID]]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn peer_suspend_and_start_are_acknowledged_without_stopping() -> io::Result<()> {
+        let mut state = streaming();
+        let mut peer = Peer::default();
+        peer.incoming.push_back(Ok(vec![0x40, SUSPEND, LOCAL_SEID]));
+        state.wait_until(&mut peer, Instant::now() + REQUEST_TIMEOUT)?;
+        assert!(state.is_suspended());
+        peer.incoming.push_back(Ok(vec![0x50, START, LOCAL_SEID]));
+        state.wait_until(&mut peer, Instant::now() + REQUEST_TIMEOUT)?;
+        assert!(!state.is_suspended());
+        state.resume(&mut peer)?;
+        assert_eq!(peer.sent.into_inner(), [[0x42, SUSPEND], [0x52, START]]);
+        Ok(())
+    }
+
+    #[test]
+    fn suspended_endpoint_closes_without_restart() -> io::Result<()> {
+        let mut state = streaming();
+        let mut peer = Peer::default();
+        peer.incoming
+            .extend([Ok(vec![0x02, SUSPEND]), Ok(vec![0x12, CLOSE])]);
+        state.suspend(&mut peer)?;
+        state.finish_endpoint(&mut peer)?;
+        assert!(state.endpoint.configuration().is_none());
+        assert_eq!(state.endpoint.release_pending(), Some(REMOTE_SEID));
+        assert_eq!(
+            peer.sent.into_inner(),
+            [[0, SUSPEND, REMOTE_SEID], [0x10, CLOSE, REMOTE_SEID]]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn suspend_rejection_keeps_streaming_and_disables_further_requests() -> io::Result<()> {
+        let mut state = streaming();
+        let mut peer = Peer::default();
+        peer.incoming
+            .push_back(Ok(vec![0x03, SUSPEND, REMOTE_SEID, BAD_STATE]));
+        state.suspend(&mut peer)?;
+        assert!(!state.is_suspended());
+        state.resume(&mut peer)?;
+        state.suspend(&mut peer)?;
+        assert_eq!(peer.sent.into_inner(), [[0, SUSPEND, REMOTE_SEID]]);
+        Ok(())
+    }
+
+    #[test]
+    fn falls_back_to_legacy_capabilities_only_on_rejection() -> io::Result<()> {
+        let mut signals = Vec::new();
+        let caps = sink_capabilities(|signal| {
+            signals.push(signal);
+            match signal {
+                GET_ALL_CAPABILITIES => Err(io::Error::other(Rejection {
+                    signal,
+                    payload: vec![],
+                })),
+                GET_CAPABILITIES => Ok(vec![1, 0]),
+                _ => panic!("unexpected signal"),
+            }
+        })?;
+        assert_eq!(signals, [GET_ALL_CAPABILITIES, GET_CAPABILITIES]);
+        assert_eq!(caps, [1, 0]);
+        let result = sink_capabilities(|signal| {
+            assert_eq!(signal, GET_ALL_CAPABILITIES);
+            Err(io::ErrorKind::TimedOut.into())
+        });
+        assert!(result.is_err_and(|error| error.kind() == io::ErrorKind::TimedOut));
+        Ok(())
+    }
 
     #[test]
     fn reconfiguration_keeps_waiting_after_discover_bad_state() {
@@ -490,8 +771,11 @@ mod tests {
         let result = configure_endpoint(
             Some(seid),
             seid,
-            SampleRate::Hz96000,
-            ChannelMode::Stereo,
+            Configuration {
+                rate: SampleRate::Hz96000,
+                channel_mode: ChannelMode::Stereo,
+                delay_reporting: false,
+            },
             |signal, body, deadline| {
                 requests.push(signal);
                 match requests.as_slice() {
@@ -504,7 +788,10 @@ mod tests {
                     }
                     [DISCOVER, DISCOVER] => Ok(vec![seid, 0x08]),
                     [DISCOVER, DISCOVER, SET_CONFIGURATION] => {
-                        assert_eq!(ldac_capabilities(&body[2..]).unwrap(), Some((0x04, 0x01)));
+                        assert_eq!(
+                            Sink::from_capabilities(body[0], false, &body[2..])?.ldac,
+                            Some((0x04, 0x01))
+                        );
                         Ok(Vec::new())
                     }
                     _ => panic!("unexpected requests: {requests:02x?}"),
@@ -521,8 +808,11 @@ mod tests {
         let error = configure_endpoint(
             Some(4),
             4,
-            SampleRate::Hz96000,
-            ChannelMode::Stereo,
+            Configuration {
+                rate: SampleRate::Hz96000,
+                channel_mode: ChannelMode::Stereo,
+                delay_reporting: false,
+            },
             |signal, _, _| {
                 requests += 1;
                 assert_eq!(signal, DISCOVER);
@@ -548,8 +838,11 @@ mod tests {
         let result = configure_endpoint(
             Some(old_seid),
             next_seid,
-            SampleRate::Hz96000,
-            ChannelMode::DualChannel,
+            Configuration {
+                rate: SampleRate::Hz96000,
+                channel_mode: ChannelMode::DualChannel,
+                delay_reporting: false,
+            },
             |signal, body, _| match signal {
                 DISCOVER => {
                     assert!(body.is_empty());
@@ -562,7 +855,10 @@ mod tests {
                 )),
                 SET_CONFIGURATION => {
                     assert_eq!(&body[..2], &[next_seid, LOCAL_SEID]);
-                    assert_eq!(ldac_capabilities(&body[2..]).unwrap(), Some((0x04, 0x02)));
+                    assert_eq!(
+                        Sink::from_capabilities(body[0], false, &body[2..])?.ldac,
+                        Some((0x04, 0x02))
+                    );
                     Ok(Vec::new())
                 }
                 _ => panic!("unexpected signal: {signal:#04x}"),
@@ -572,16 +868,46 @@ mod tests {
     }
 
     #[test]
+    fn interrupted_configuration_aborts_the_requested_endpoint() {
+        let mut requests = Vec::new();
+        let result = configure_endpoint(
+            None,
+            8,
+            Configuration {
+                rate: SampleRate::Hz48000,
+                channel_mode: ChannelMode::Stereo,
+                delay_reporting: false,
+            },
+            |signal, body, _| {
+                requests.push(signal);
+                if signal == SET_CONFIGURATION {
+                    return Err(io::ErrorKind::Interrupted.into());
+                }
+                assert_eq!(body, [8]);
+                Ok(Vec::new())
+            },
+        );
+        assert_eq!(requests, [SET_CONFIGURATION, ABORT]);
+        assert!(result.is_err_and(|error| error.kind() == io::ErrorKind::Interrupted));
+    }
+
+    #[test]
     fn first_configuration_does_not_wait_for_a_release() {
         configure_endpoint(
             None,
             4,
-            SampleRate::Hz44100,
-            ChannelMode::Stereo,
+            Configuration {
+                rate: SampleRate::Hz44100,
+                channel_mode: ChannelMode::Stereo,
+                delay_reporting: false,
+            },
             |signal, body, deadline| {
                 assert_eq!(signal, SET_CONFIGURATION);
                 assert!(deadline.is_none());
-                assert_eq!(ldac_capabilities(&body[2..]).unwrap(), Some((0x20, 0x01)));
+                assert_eq!(
+                    Sink::from_capabilities(body[0], false, &body[2..])?.ldac,
+                    Some((0x20, 0x01))
+                );
                 Ok(Vec::new())
             },
         )

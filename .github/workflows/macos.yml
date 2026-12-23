@@ -18,6 +18,16 @@ jobs:
           persist-credentials: false
           submodules: recursive
 
+      - name: Lint btpipe and the HAL driver
+        run: |
+          cargo clippy --all-targets -- -D warnings
+          bash scripts/build-hal.sh clippy
+
+      - name: Test btpipe and the HAL driver
+        run: |
+          cargo test
+          bash scripts/build-hal.sh test
+
       - name: Build the Apple Silicon executable
         run: |
           cargo build --release --locked

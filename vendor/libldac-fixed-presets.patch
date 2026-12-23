@@ -32,3 +32,25 @@
 +
 +    return LDACBT_S_OK;
  }
+--- a/src/ldacBT_internal.c
++++ b/src/ldacBT_internal.c
+@@ -29,6 +29,11 @@
+ DECLFUNC const LDACBT_EQMID_PROPERTY tbl_ldacbt_eqmid_property[] = {
++    /* btpipe uses nominal kbps as private EQMID and config IDs.
++     * Keep descending frame sizes for ldacBT_get_eqmid_from_frmlen. */
+     /* kbps,    ID               , label, ID for 2DH5     */
+     /* 990 */ { LDACBT_EQMID_HQ, "HQ" , LDACBT_2DH5_02 },
++    /* 882 */ { 882, "882", 882 },
++    /* 768 */ { 768, "768", 768 },
+     /* 660 */ { LDACBT_EQMID_SQ, "SQ" , LDACBT_2DH5_03 },
++    /* 576 */ { 576, "576", 576 },
+     /* 492 */ { LDACBT_EQMID_Q0, "Q0" , LDACBT_2DH5_04 },
+     /* 396 */ { LDACBT_EQMID_Q1, "Q1" , LDACBT_2DH5_05 },
+@@ -56,4 +61,7 @@
+     { LDACBT_2DH5_02,     2,    330,   165},
++    { 882,                2,    294,   147},
++    { 768,                2,    256,   128},
+     { LDACBT_2DH5_03,     3,    220,   110},
++    { 576,                3,    192,    96},
+     { LDACBT_2DH5_04,     4,    164,    82},
+     { LDACBT_2DH5_05,     5,    132,    66},

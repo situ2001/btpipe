@@ -1,3 +1,4 @@
+mod instance;
 mod logging;
 
 use crate::{
@@ -7,12 +8,13 @@ use crate::{
         encoder::ldac::{BitDepth, Bitrate, BitrateMode, ChannelMode},
         pcm::SampleRate,
     },
-    bluetooth::{self, Backend, avdtp::Session},
-    playback::{self, StreamConfig, StreamOptions},
+    bluetooth::{self, avdtp::Session},
+    playback::{self, OutputOptions, StreamConfig, StreamOptions},
     tui::{
         self,
         protocol::{self, Event},
     },
+    workarounds::awdl,
 };
 use clap::{Args, Parser, Subcommand};
 use std::{io, process::ExitCode, str::FromStr};
@@ -31,7 +33,16 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    /// List paired Bluetooth devices
+    #[command(hide = true)]
+    AwdlDaemon,
+    #[command(hide = true)]
+    ClassicChannel {
+        address: String,
+        psm: u16,
+        #[arg(long)]
+        takeover: bool,
+    },
+    /// List paired Bluetooth Classic devices
     List,
     /// Open the interactive playback console (default)
     Tui,
@@ -46,6 +57,9 @@ enum Command {
     Test {
         #[command(flatten)]
         bluetooth: BluetoothArgs,
+        /// Pause AWDL and NAN during playback (requires the AWDL helper)
+        #[arg(long)]
+        pause_awdl: bool,
         /// Paired headset name or Bluetooth address
         headset: String,
     },
@@ -62,9 +76,9 @@ enum Command {
         /// PCM format at the LDAC encoder input
         #[arg(long, value_enum, default_value = "float32")]
         bit_depth: BitDepth,
-        /// Fixed LDAC bitrate in kbps, auto, or auto:<min-kbps>
-        #[arg(long, value_name = "kbps|auto[:min]", default_value = "auto")]
-        bitrate: BitrateArg,
+        /// Fixed LDAC bitrate in kbps, auto, or auto-max:<max-kbps>. Defaults to adaptive SQ (660 kbps at 48/96 kHz, 606 at 44.1/88.2 kHz).
+        #[arg(long, value_name = "kbps|auto|auto-max:<max>")]
+        bitrate: Option<BitrateArg>,
         /// LDAC channel mode
         #[arg(long, value_enum, default_value = "stereo")]
         channel_mode: ChannelMode,
@@ -77,6 +91,12 @@ enum Command {
         /// Automatically route macOS default output to btpipe Output and restore on exit
         #[arg(long)]
         auto_output: bool,
+        /// Reconnect automatically if the Bluetooth link drops
+        #[arg(long)]
+        reconnect: bool,
+        /// Pause AWDL and NAN during playback (requires the AWDL helper)
+        #[arg(long)]
+        pause_awdl: bool,
         /// Paired headset name or Bluetooth address
         headset: String,
     },
@@ -84,42 +104,28 @@ enum Command {
 
 #[derive(Args)]
 struct BluetoothArgs {
-    /// Use the Classic Bluetooth XPC backend
+    /// Release the system connection first. This can interrupt calls and other profiles
     #[arg(long)]
-    xpc: bool,
-    /// Let the CLI release the headset's system connection
-    #[arg(long, requires = "xpc")]
     takeover: bool,
 }
 
-impl BluetoothArgs {
-    fn backend(self) -> Backend {
-        if self.xpc {
-            Backend::ClassicXpc {
-                takeover: self.takeover,
-            }
-        } else {
-            Backend::Public
+impl Cli {
+    fn instance_label(&self) -> Option<&'static str> {
+        if self.tui_events {
+            return None;
+        }
+        match &self.command {
+            None | Some(Command::Tui) => Some("tui"),
+            Some(Command::Stream { .. }) => Some("stream"),
+            Some(Command::Test { .. }) => Some("test"),
+            Some(Command::Probe { .. }) => Some("probe"),
+            Some(Command::AwdlDaemon | Command::ClassicChannel { .. } | Command::List) => None,
         }
     }
 }
 
 pub(crate) fn run() -> ExitCode {
-    let cli = Cli::parse();
-    let result = match cli.command.unwrap_or(Command::Tui) {
-        Command::Tui => tui::run(),
-        command => {
-            let logs = logging::Logs::start();
-            let result = if cli.tui_events {
-                protocol::report(|report| execute(command, true, report))
-            } else {
-                execute(command, false, &mut print_event)
-            };
-            logs.finish();
-            result
-        }
-    };
-    match result {
+    match dispatch(Cli::parse()) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             eprintln!("btpipe: {error}");
@@ -128,8 +134,35 @@ pub(crate) fn run() -> ExitCode {
     }
 }
 
+fn dispatch(cli: Cli) -> io::Result<()> {
+    let _instance = cli.instance_label().map(instance::acquire).transpose()?;
+    match cli.command.unwrap_or(Command::Tui) {
+        Command::Tui => tui::run(),
+        command => {
+            let logs = logging::Logs::start();
+            let result = if cli.tui_events {
+                protocol::report(|report| execute(command, true, report))
+            } else {
+                let mut waiting = false;
+                execute(command, false, &mut |event| {
+                    print_event(event, &mut waiting)
+                })
+            };
+            logs.finish();
+            result
+        }
+    }
+}
+
 fn execute(command: Command, tui_worker: bool, report: &mut dyn FnMut(Event)) -> io::Result<()> {
+    let controls = protocol::controls(tui_worker)?;
     match command {
+        Command::AwdlDaemon => awdl::run_daemon()?,
+        Command::ClassicChannel {
+            address,
+            psm,
+            takeover,
+        } => bluetooth::run_channel_owner(&address, psm, takeover)?,
         Command::List => {
             let devices = bluetooth::paired_devices()?;
             if devices.is_empty() {
@@ -141,17 +174,27 @@ fn execute(command: Command, tui_worker: bool, report: &mut dyn FnMut(Event)) ->
         }
         Command::Probe { bluetooth, headset } => {
             let device = bluetooth::paired_device(&headset)?;
-            let mut session = Session::connect(&device, bluetooth.backend())?;
+            let mut session = Session::connect(&device, bluetooth.takeover)?;
             let sinks = session.sinks()?;
             report(Event::Probe {
                 device: device.name,
                 sinks,
             });
         }
-        Command::Test { bluetooth, headset } => {
-            playback::play_test_tone(&headset, bluetooth.backend(), &mut |event| {
-                report(Event::Playback(event));
-            })?;
+        Command::Test {
+            bluetooth,
+            pause_awdl,
+            headset,
+        } => {
+            playback::play_test_tone(
+                &headset,
+                bluetooth.takeover,
+                OutputOptions {
+                    telemetry: tui_worker,
+                    pause_awdl,
+                },
+                &mut |event| report(Event::Playback(event)),
+            )?;
         }
         Command::Stream {
             bluetooth,
@@ -163,12 +206,18 @@ fn execute(command: Command, tui_worker: bool, report: &mut dyn FnMut(Event)) ->
             crossfeed,
             follow_rate,
             auto_output,
+            reconnect,
+            pause_awdl,
             headset,
         } => {
-            let bitrate = bitrate.for_rate(sample_rate).map_err(io::Error::other)?;
+            let bitrate = bitrate
+                .map(|arg| arg.for_rate(sample_rate))
+                .transpose()
+                .map_err(io::Error::other)?
+                .unwrap_or_default();
             playback::stream_system_audio(
                 &headset,
-                bluetooth.backend(),
+                bluetooth.takeover,
                 input,
                 StreamOptions {
                     config: StreamConfig {
@@ -180,18 +229,24 @@ fn execute(command: Command, tui_worker: bool, report: &mut dyn FnMut(Event)) ->
                     },
                     follow_rate,
                     auto_output,
+                    reconnect,
+                    output: OutputOptions {
+                        telemetry: tui_worker,
+                        pause_awdl,
+                    },
                 },
-                &protocol::controls(tui_worker)?,
+                &controls,
                 &mut |event| report(Event::Playback(event)),
             )?;
         }
-        Command::Tui => unreachable!("the TUI owns its terminal and event loop"),
+        Command::Tui => unreachable!("handled before logging"),
     }
     Ok(())
 }
 
 fn bitrate_choices(rate: SampleRate) -> String {
-    Bitrate::presets()
+    Bitrate::TIERS
+        .into_iter()
         .map(|bitrate| bitrate.kbps_at(rate).to_string())
         .collect::<Vec<_>>()
         .join(", ")
@@ -200,7 +255,7 @@ fn bitrate_choices(rate: SampleRate) -> String {
 #[derive(Clone, Copy)]
 enum BitrateArg {
     Auto,
-    AutoMin(u32),
+    AutoMax(u32),
     Fixed(u32),
 }
 
@@ -211,13 +266,13 @@ impl FromStr for BitrateArg {
         if value == "auto" {
             return Ok(Self::Auto);
         }
-        if let Some(floor) = value.strip_prefix("auto:")
-            && let Ok(kbps) = floor.parse()
+        if let Some(ceiling) = value.strip_prefix("auto-max:")
+            && let Ok(kbps) = ceiling.parse()
             && SampleRate::OPTIONS
                 .into_iter()
-                .any(|rate| Self::AutoMin(kbps).for_rate(rate).is_ok())
+                .any(|rate| Self::AutoMax(kbps).for_rate(rate).is_ok())
         {
-            return Ok(Self::AutoMin(kbps));
+            return Ok(Self::AutoMax(kbps));
         }
         if let Ok(kbps) = value.parse()
             && SampleRate::OPTIONS
@@ -234,19 +289,20 @@ impl BitrateArg {
     fn for_rate(self, rate: SampleRate) -> Result<BitrateMode, String> {
         match self {
             Self::Auto => Ok(BitrateMode::Auto),
-            Self::AutoMin(kbps) => [Bitrate::Q0, Bitrate::SQ]
+            Self::AutoMax(kbps) => BitrateMode::ADAPTIVE
                 .into_iter()
-                .find(|bitrate| bitrate.kbps_at(rate) == kbps)
-                .map(BitrateMode::AutoMin)
+                .find(|mode| mode.ceiling().kbps_at(rate) == kbps)
                 .ok_or_else(|| {
+                    let choices = BitrateMode::ADAPTIVE
+                        .map(|mode| mode.ceiling().kbps_at(rate).to_string())
+                        .join(", ");
                     format!(
-                        "unsupported ABR floor {kbps} kbps at {} Hz; choose {} or {}",
-                        rate.hz(),
-                        Bitrate::Q0.kbps_at(rate),
-                        Bitrate::SQ.kbps_at(rate)
+                        "unsupported ABR ceiling {kbps} kbps at {} Hz; choose {choices} kbps",
+                        rate.hz()
                     )
                 }),
-            Self::Fixed(kbps) => Bitrate::presets()
+            Self::Fixed(kbps) => Bitrate::TIERS
+                .into_iter()
                 .find(|bitrate| bitrate.kbps_at(rate) == kbps)
                 .map(BitrateMode::Fixed)
                 .ok_or_else(|| {
@@ -260,7 +316,7 @@ impl BitrateArg {
     }
 }
 
-fn print_event(event: Event) {
+fn print_event(event: Event, waiting: &mut bool) {
     use playback::Event as Playback;
 
     match event {
@@ -274,9 +330,9 @@ fn print_event(event: Event) {
         }) => {
             let rate = match config.bitrate {
                 BitrateMode::Auto => format!("auto (starting at {target_kbps} kbps)"),
-                BitrateMode::AutoMin(floor) => format!(
-                    "auto >= {} kbps (starting at {target_kbps} kbps)",
-                    floor.kbps_at(config.sample_rate)
+                BitrateMode::AutoSq => format!(
+                    "auto <= {} kbps (starting at {target_kbps} kbps)",
+                    config.bitrate.ceiling().kbps_at(config.sample_rate)
                 ),
                 BitrateMode::Fixed(_) => format!("{target_kbps} kbps"),
             };
@@ -287,6 +343,15 @@ fn print_event(event: Event) {
                 config.bit_depth.label()
             );
         }
+        Event::Playback(Playback::Reconnecting { reason, retry_in }) => {
+            eprintln!(
+                "Reconnecting in {}s ({reason}). Press Ctrl-C to stop.",
+                retry_in.as_secs()
+            );
+        }
+        Event::Playback(Playback::AwdlUnavailable) => {
+            eprintln!("AWDL helper unavailable. Continuing without Pause AWDL.");
+        }
         Event::Playback(Playback::StartingTap) => {
             eprintln!("Starting Process Tap. Allow System Audio Recording if macOS asks.");
         }
@@ -296,6 +361,18 @@ fn print_event(event: Event) {
                 "Select btpipe Output in Sound settings or your player. Press Ctrl-C to stop."
             ),
         },
+        Event::Playback(Playback::WaitingForAudio(_)) => {
+            *waiting = true;
+            println!("Waiting for audio.");
+        }
+        Event::Playback(Playback::Suspended) => {
+            *waiting = true;
+            println!("Suspended. Audio will resume automatically.");
+        }
+        Event::Playback(Playback::Progress { .. }) if *waiting => {
+            *waiting = false;
+            println!("Streaming system audio.");
+        }
         Event::Playback(Playback::Closed { sent }) => println!(
             "LDAC stream closed after sending {:.2} seconds of audio",
             sent.as_secs_f64()
@@ -338,13 +415,33 @@ mod cli_tests {
     use clap::error::ErrorKind;
 
     #[test]
+    fn only_standalone_session_commands_lock_the_instance() -> Result<(), clap::Error> {
+        for (args, label) in [
+            ("btpipe", Some("tui")),
+            ("btpipe tui", Some("tui")),
+            ("btpipe stream Headset", Some("stream")),
+            ("btpipe test Headset", Some("test")),
+            ("btpipe probe Headset", Some("probe")),
+            ("btpipe awdl-daemon", None),
+            ("btpipe classic-channel 00:11:22:33:44:55 25", None),
+            ("btpipe list", None),
+        ] {
+            let cli = Cli::try_parse_from(args.split_whitespace())?;
+            assert_eq!(cli.instance_label(), label, "{args}");
+            let worker = Cli::try_parse_from(args.split_whitespace().chain(["--tui-events"]))?;
+            assert_eq!(worker.instance_label(), None, "{args} --tui-events");
+        }
+        Ok(())
+    }
+
+    #[test]
     fn tui_worker_reuses_stream_arguments() {
         let cli = Cli::try_parse_from([
             "btpipe",
             "--tui-events",
             "stream",
-            "--xpc",
             "--takeover",
+            "--reconnect",
             "--input",
             "hal",
             "--bitrate",
@@ -355,65 +452,63 @@ mod cli_tests {
         .unwrap();
         assert!(cli.tui_events);
         assert!(
-            matches!(cli.command, Some(Command::Stream { bluetooth: BluetoothArgs { xpc: true, takeover: true }, input: Input::Hal, bitrate: BitrateArg::Auto, headset, .. }) if headset == "00-1A-7D-DA-71-13")
+            matches!(cli.command, Some(Command::Stream { bluetooth: BluetoothArgs { takeover: true }, input: Input::Hal, bitrate: Some(BitrateArg::Auto), reconnect: true, headset, .. }) if headset == "00-1A-7D-DA-71-13")
         );
     }
 
     #[test]
     fn test_tone_accepts_a_paired_headset_and_bluetooth_flags() {
-        let cli =
-            Cli::try_parse_from(["btpipe", "test", "--xpc", "--takeover", "Headset"]).unwrap();
-        let Some(Command::Test { bluetooth, headset }) = cli.command else {
+        let cli = Cli::try_parse_from(["btpipe", "test", "--takeover", "Headset"]).unwrap();
+        let Some(Command::Test {
+            bluetooth,
+            headset,
+            pause_awdl: false,
+        }) = cli.command
+        else {
             panic!("expected the headset test command");
         };
         assert_eq!(headset, "Headset");
-        assert!(matches!(
-            bluetooth.backend(),
-            Backend::ClassicXpc { takeover: true }
-        ));
+        assert!(bluetooth.takeover);
     }
 
     #[test]
-    fn defaults_to_public_backend_hal_and_abr() {
+    fn defaults_to_hal_and_abr_without_takeover() {
         let cli = Cli::try_parse_from(["btpipe", "stream", "Your headset"]).unwrap();
         let Some(Command::Stream {
             bluetooth,
             input: Input::Hal,
-            bitrate: BitrateArg::Auto,
+            bitrate: None,
+            reconnect: false,
+            pause_awdl: false,
             headset,
             ..
         }) = cli.command
         else {
             panic!("expected an adaptive HAL stream");
         };
-        assert!(matches!(bluetooth.backend(), Backend::Public));
+        assert_eq!(BitrateMode::default(), BitrateMode::AutoSq);
+        assert!(!bluetooth.takeover);
         assert_eq!(headset, "Your headset");
     }
 
     #[test]
-    fn takeover_requires_xpc() {
-        let Err(error) = Cli::try_parse_from(["btpipe", "stream", "--takeover", "Headset"])
-        else {
-            panic!("expected XPC to be required");
-        };
-        assert_eq!(error.kind(), ErrorKind::MissingRequiredArgument);
-        assert!(error.to_string().contains("--xpc"));
-
-        let cli =
-            Cli::try_parse_from(["btpipe", "stream", "--xpc", "--takeover", "Headset"]).unwrap();
-        let Some(Command::Stream {
-            bluetooth,
-            input: Input::Hal,
-            bitrate: BitrateArg::Auto,
-            ..
-        }) = cli.command
-        else {
-            panic!("expected an adaptive HAL stream");
-        };
-        assert!(matches!(
-            bluetooth.backend(),
-            Backend::ClassicXpc { takeover: true }
-        ));
+    fn awdl_suppression_is_opt_in_for_streams_and_test_tones() -> Result<(), clap::Error> {
+        for command in ["stream", "test"] {
+            let cli = Cli::try_parse_from(["btpipe", command, "--pause-awdl", "Headset"])?;
+            assert!(matches!(
+                cli.command,
+                Some(
+                    Command::Test {
+                        pause_awdl: true,
+                        ..
+                    } | Command::Stream {
+                        pause_awdl: true,
+                        ..
+                    }
+                )
+            ));
+        }
+        Ok(())
     }
 
     #[test]
@@ -430,7 +525,7 @@ mod cli_tests {
         .unwrap();
         let Some(Command::Stream {
             input: Input::Tap,
-            bitrate: BitrateArg::Fixed(bitrate),
+            bitrate: Some(BitrateArg::Fixed(bitrate)),
             ..
         }) = cli.command
         else {
@@ -443,5 +538,28 @@ mod cli_tests {
             panic!("expected an unsupported bitrate to be rejected");
         };
         assert_eq!(error.kind(), ErrorKind::ValueValidation);
+    }
+
+    #[test]
+    fn stream_accepts_auto_max_tiers_and_normalizes_hq_to_auto() {
+        for raw in ["auto-max:330", "auto-max:303"] {
+            assert!(raw.parse::<BitrateArg>().is_err());
+        }
+        for (raw, rate, expected) in [
+            ("auto-max:660", SampleRate::Hz48000, BitrateMode::AutoSq),
+            ("auto-max:990", SampleRate::Hz48000, BitrateMode::Auto),
+            ("auto-max:606", SampleRate::Hz44100, BitrateMode::AutoSq),
+        ] {
+            let cli =
+                Cli::try_parse_from(["btpipe", "stream", "--bitrate", raw, "Headset"]).unwrap();
+            let Some(Command::Stream {
+                bitrate: Some(bitrate),
+                ..
+            }) = cli.command
+            else {
+                panic!("expected stream command");
+            };
+            assert_eq!(bitrate.for_rate(rate).unwrap(), expected);
+        }
     }
 }

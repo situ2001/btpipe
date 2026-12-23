@@ -237,12 +237,9 @@
   <!-- Static labels & settings -->
   <g>
     <text x="20.0" y="24.4" fill="#2DD4DF" font-weight="700" xml:space="preserve">btpipe</text>
-    <text x="324.0" y="24.4" fill="#B8C1D1" xml:space="preserve">HAL</text>
-    <text x="356.0" y="24.4" fill="#636D83" xml:space="preserve">·</text>
-    <text x="372.0" y="24.4" fill="#B8C1D1" xml:space="preserve">Classic XPC</text>
-    <text x="468.0" y="24.4" fill="#636D83" xml:space="preserve">·</text>
-    <text x="484.0" y="24.4" fill="#2DD4DF" xml:space="preserve">Ta</text>
-    <text x="500.0" y="24.4" fill="#2DD4DF" xml:space="preserve">keover</text>
+    <text x="380.0" y="24.4" fill="#B8C1D1" xml:space="preserve">HAL</text>
+    <text x="412.0" y="24.4" fill="#636D83" xml:space="preserve">·</text>
+    <text x="428.0" y="24.4" fill="#2DD4DF" xml:space="preserve">Takeover</text>
     <text x="804.0" y="24.4" fill="#B8C1D1" xml:space="preserve">More actions</text>
     <text x="28.0" y="43.4" fill="#636D83" font-weight="700" xml:space="preserve">Bluetooth</text>
     <text x="388.0" y="43.4" fill="#22D65B" font-weight="700" xml:space="preserve">Playback</text>

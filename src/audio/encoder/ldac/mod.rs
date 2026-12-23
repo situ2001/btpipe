@@ -96,26 +96,24 @@ pub struct Bitrate {
 }
 
 impl Bitrate {
+    pub const HQ: Self = Self::preset(990, 0);
     pub const SQ: Self = Self::preset(660, 1);
-    pub const Q0: Self = Self::preset(492, 3);
+    pub(super) const Q0: Self = Self::preset(492, 3);
+    pub const MQ: Self = Self::preset(330, 2);
+    pub const TIERS: [Self; 3] = [Self::MQ, Self::SQ, Self::HQ];
     pub const DEFAULT: Self = Self::SQ;
 
-    // EQMIDs in ldacBT.h and ldacBT_ex.h, ordered by the vendored preset table.
-    // These bitrates are for 48 kHz stereo.
-    const PRESETS: [Self; 13] = [
-        Self::preset(990, 0), // HQ
+    // ABR follows the patched 2-DH5 table down to MQ. Private EQMIDs
+    // use the nominal 48 kHz bitrate and stay out of the selectable tiers.
+    const PRESETS: [Self; 8] = [
+        Self::HQ,
+        Self::preset(882, 882),
+        Self::preset(768, 768),
         Self::SQ,
-        Self::Q0,              // Q0
-        Self::preset(396, 4),  // Q1
-        Self::preset(330, 2),  // MQ
-        Self::preset(282, 5),  // Q2
-        Self::preset(246, 6),  // Q3
-        Self::preset(216, 7),  // Q4
-        Self::preset(198, 8),  // Q5
-        Self::preset(180, 9),  // Q6
-        Self::preset(162, 10), // Q7
-        Self::preset(150, 11), // Q8
-        Self::preset(138, 12), // Q9 (EQMID_END)
+        Self::preset(576, 576),
+        Self::Q0,             // Q0
+        Self::preset(396, 4), // Q1
+        Self::MQ,
     ];
 
     const fn preset(kbps: u32, eqmid: c_int) -> Self {
@@ -234,7 +232,7 @@ impl Encoder {
         Ok(())
     }
 
-    pub fn set_depth(&mut self, depth: BitDepth, bitrate: Bitrate) -> io::Result<()> {
+    pub fn reset(&mut self, depth: BitDepth, bitrate: Bitrate) -> io::Result<()> {
         let mut encoder = Self::with_format(
             self.mtu as u16,
             bitrate,
@@ -394,9 +392,7 @@ mod tests {
 
     #[test]
     fn every_preset_encodes_at_its_selected_bitrate() {
-        let expected = [
-            990, 660, 492, 396, 330, 282, 246, 216, 198, 180, 162, 150, 138,
-        ];
+        let expected = [990, 882, 768, 660, 576, 492, 396, 330];
         assert!(Bitrate::supported_kbps().eq(expected));
 
         let mut pcm = [0.0; SAMPLES_PER_BLOCK];
@@ -481,7 +477,7 @@ mod tests {
             }
             assert_eq!(last_kbps, Some(bitrate.kbps()));
         }
-        encoder.set_depth(BitDepth::S24, Bitrate::DEFAULT).unwrap();
+        encoder.reset(BitDepth::S24, Bitrate::DEFAULT).unwrap();
         let (next_sequence, next_timestamp) = (0..24)
             .find_map(|_| {
                 let packet = encoder.packet(&mut pcm).unwrap()?;

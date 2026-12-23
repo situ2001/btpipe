@@ -12,7 +12,7 @@ pub(super) const START: u8 = 0x07;
 pub(super) const CLOSE: u8 = 0x08;
 pub(super) const SUSPEND: u8 = 0x09;
 pub(super) const ABORT: u8 = 0x0a;
-const GET_ALL_CAPABILITIES: u8 = 0x0c;
+pub(super) const GET_ALL_CAPABILITIES: u8 = 0x0c;
 const DELAY_REPORT: u8 = 0x0d;
 pub(super) const BAD_STATE: u8 = 0x31;
 const MEDIA_CODEC: u8 = 0x07;
@@ -25,9 +25,28 @@ const MONO: u8 = 0x04;
 const STEREO: u8 = 0x01;
 const LOCAL_MODES: u8 = STEREO | DUAL_CHANNEL;
 
-pub(super) fn configuration(seid: u8, rate: SampleRate, mode: ChannelMode) -> Vec<u8> {
+#[derive(Clone, Copy)]
+pub(super) struct Configuration {
+    pub rate: SampleRate,
+    pub channel_mode: ChannelMode,
+    pub delay_reporting: bool,
+}
+
+impl Configuration {
+    fn append_to(self, body: &mut Vec<u8>) {
+        body.extend(codec_config(
+            frequency_bit(self.rate),
+            channel_mode_bit(self.channel_mode),
+        ));
+        if self.delay_reporting {
+            body.extend([DELAY_REPORTING, 0]);
+        }
+    }
+}
+
+pub(super) fn configuration(seid: u8, config: Configuration) -> Vec<u8> {
     let mut body = vec![seid, LOCAL_SEID];
-    body.extend(codec_config(frequency_bit(rate), channel_mode_bit(mode)));
+    config.append_to(&mut body);
     body
 }
 
@@ -76,9 +95,34 @@ pub(crate) struct Sink {
     pub(super) seid: u8,
     pub busy: bool,
     pub ldac: Option<(u8, u8)>,
+    pub(super) delay_reporting: bool,
 }
 
 impl Sink {
+    pub(super) fn from_capabilities(seid: u8, busy: bool, mut bytes: &[u8]) -> io::Result<Self> {
+        let mut sink = Self {
+            seid,
+            busy,
+            ldac: None,
+            delay_reporting: false,
+        };
+        while !bytes.is_empty() {
+            let [category, length, rest @ ..] = bytes else {
+                return Err(io::Error::other("truncated AVDTP capability header"));
+            };
+            let (value, tail) = rest
+                .split_at_checked(usize::from(*length))
+                .ok_or_else(|| io::Error::other("truncated AVDTP capability value"))?;
+            if *category == MEDIA_CODEC && value.len() == 10 && value[..8] == SONY_LDAC {
+                sink.ldac = Some((value[8], value[9]));
+            } else if *category == DELAY_REPORTING && value.is_empty() {
+                sink.delay_reporting = true;
+            }
+            bytes = tail;
+        }
+        Ok(sink)
+    }
+
     pub(crate) fn number(&self) -> u8 {
         self.seid >> 2
     }
@@ -137,12 +181,21 @@ pub(super) fn discovered_sinks(bytes: &[u8]) -> io::Result<impl Iterator<Item = 
         .map(|sep| (sep[0] & 0xfc, sep[0] & 2 != 0)))
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum PeerAction {
+    Unchanged,
+    Start,
+    Suspend,
+    Release,
+}
+
 pub(super) fn peer_reply(
     header: u8,
     signal: u8,
     body: &[u8],
-    active: Option<(SampleRate, ChannelMode)>,
-) -> (Vec<u8>, bool) {
+    active: Option<Configuration>,
+    open: bool,
+) -> (Vec<u8>, PeerAction) {
     let mut response = vec![header & 0xf0 | 2, signal];
     let configured = active.is_some();
     match signal {
@@ -150,25 +203,29 @@ pub(super) fn peer_reply(
         GET_CAPABILITIES | GET_ALL_CAPABILITIES | GET_CONFIGURATION
             if body == [LOCAL_SEID] && (signal != GET_CONFIGURATION || configured) =>
         {
-            let (rates, modes) = if signal == GET_CONFIGURATION {
-                let Some((rate, channel_mode)) = active else {
-                    unreachable!("configuration requires a selected rate and channel mode")
-                };
-                (frequency_bit(rate), channel_mode_bit(channel_mode))
+            if let (GET_CONFIGURATION, Some(config)) = (signal, active) {
+                config.append_to(&mut response);
             } else {
-                (LOCAL_RATES, LOCAL_MODES)
-            };
-            response.extend(codec_config(rates, modes));
-            if signal == GET_ALL_CAPABILITIES {
-                response.extend([DELAY_REPORTING, 0]);
+                response.extend(codec_config(LOCAL_RATES, LOCAL_MODES));
+                if signal == GET_ALL_CAPABILITIES {
+                    response.extend([DELAY_REPORTING, 0]);
+                }
             }
         }
         GET_CAPABILITIES | GET_ALL_CAPABILITIES | GET_CONFIGURATION => {
             response[0] |= 1;
             response.push(if body == [LOCAL_SEID] { 0x31 } else { 0x12 });
         }
-        // End the prototype session rather than restarting after a peer stop.
-        ABORT | CLOSE | SUSPEND if configured && body == [LOCAL_SEID] => return (response, true),
+        ABORT | CLOSE if configured && body == [LOCAL_SEID] => {
+            return (response, PeerAction::Release);
+        }
+        START if open && body == [LOCAL_SEID] => return (response, PeerAction::Start),
+        SUSPEND if open && body == [LOCAL_SEID] => return (response, PeerAction::Suspend),
+        START | SUSPEND => {
+            response[0] |= 1;
+            let seid = body.first().copied().unwrap_or_default();
+            response.extend([seid, if seid == LOCAL_SEID { BAD_STATE } else { 0x12 }]);
+        }
         DELAY_REPORT if configured && parse_delay_report(signal, body).is_some() => {}
         SET_CONFIGURATION => {
             response[0] |= 1;
@@ -176,7 +233,7 @@ pub(super) fn peer_reply(
         }
         _ => response[0] = header & 0xf0 | 1,
     }
-    (response, false)
+    (response, PeerAction::Unchanged)
 }
 
 pub(super) fn parse_delay_report(signal: u8, body: &[u8]) -> Option<u16> {
@@ -184,7 +241,7 @@ pub(super) fn parse_delay_report(signal: u8, body: &[u8]) -> Option<u16> {
         .then(|| u16::from_be_bytes([body[1], body[2]]))
 }
 
-/// Frame fixed-length signals in the Classic XPC byte stream. The single-packet
+/// Frame fixed-length signals in the Classic byte stream. The single-packet
 /// AVDTP format has no general length field. For variable-length signals the
 /// prototype relies on the daemon delivering one such signal per read batch.
 pub(super) fn stream_packet_len(bytes: &[u8]) -> io::Result<Option<usize>> {
@@ -193,7 +250,7 @@ pub(super) fn stream_packet_len(bytes: &[u8]) -> io::Result<Option<usize>> {
     };
     if header & 0x0c != 0 {
         return Err(io::Error::other(
-            "fragmented signaling is not supported by Classic XPC",
+            "fragmented signaling is not supported by Classic",
         ));
     }
     let signal = signal & 0x3f;
@@ -215,27 +272,11 @@ pub(super) fn stream_packet_len(bytes: &[u8]) -> io::Result<Option<usize>> {
         (2, DISCOVER | GET_CAPABILITIES | GET_ALL_CAPABILITIES | GET_CONFIGURATION) => bytes.len(),
         _ => {
             return Err(io::Error::other(format!(
-                "unsupported Classic XPC signaling frame {signal:#04x}"
+                "unsupported Classic signaling frame {signal:#04x}"
             )));
         }
     };
     Ok((bytes.len() >= length).then_some(length))
-}
-
-pub(super) fn ldac_capabilities(mut bytes: &[u8]) -> io::Result<Option<(u8, u8)>> {
-    while !bytes.is_empty() {
-        let [category, length, rest @ ..] = bytes else {
-            return Err(io::Error::other("truncated AVDTP capability header"));
-        };
-        let (value, tail) = rest
-            .split_at_checked(usize::from(*length))
-            .ok_or_else(|| io::Error::other("truncated AVDTP capability value"))?;
-        if *category == MEDIA_CODEC && value.len() == 10 && value[..8] == SONY_LDAC {
-            return Ok(Some((value[8], value[9])));
-        }
-        bytes = tail;
-    }
-    Ok(None)
 }
 
 #[cfg(test)]
@@ -247,14 +288,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn xpc_set_configuration_command_reaches_the_reject_handler() {
+    fn stream_set_configuration_command_reaches_the_reject_handler() {
         let mut command = vec![0x70, SET_CONFIGURATION, LOCAL_SEID, 8];
         command.extend(codec_config(FREQ_48000, STEREO));
         assert_eq!(stream_packet_len(&command[..3]).unwrap(), None);
         let length = stream_packet_len(&command).unwrap().unwrap();
-        let (reply, stopped) = peer_reply(command[0], command[1], &command[2..length], None);
+        let (reply, action) = peer_reply(command[0], command[1], &command[2..length], None, false);
         assert_eq!(reply, [0x73, SET_CONFIGURATION, 0, 0x31]);
-        assert!(!stopped);
+        assert_eq!(action, PeerAction::Unchanged);
     }
 
     #[test]
@@ -266,70 +307,86 @@ mod tests {
     }
 
     #[test]
-    fn matches_sony_ldac_and_its_stereo_rate() {
+    fn matches_sony_ldac_and_its_stereo_rate() -> io::Result<()> {
         let mut caps = vec![1, 0, 7, 10];
         caps.extend(SONY_LDAC);
         caps.extend([FREQ_48000 | 0x04, STEREO | 0x02]);
-        let sink = Sink {
-            seid: 4,
-            busy: false,
-            ldac: ldac_capabilities(&caps).unwrap(),
-        };
+        let sink = Sink::from_capabilities(4, false, &caps)?;
         assert!(sink.supports_stereo(SampleRate::Hz48000));
         assert!(sink.supports_stereo(SampleRate::Hz96000));
         assert!(!sink.supports_stereo(SampleRate::Hz44100));
         assert_eq!(sink.ldac_rate_labels(), vec!["48", "96"]);
         assert_eq!(sink.ldac_channel_modes(), vec!["Stereo", "Dual"]);
         caps[6] = 0x4f;
-        assert_eq!(ldac_capabilities(&caps).unwrap(), None);
+        assert_eq!(Sink::from_capabilities(4, false, &caps)?.ldac, None);
+        Ok(())
+    }
+
+    #[test]
+    fn negotiates_delay_reporting_only_when_advertised() -> io::Result<()> {
+        let mut caps = codec_config(FREQ_48000, STEREO).to_vec();
+        for supported in [false, true] {
+            if supported {
+                caps.extend([DELAY_REPORTING, 0]);
+            }
+            let sink = Sink::from_capabilities(8, false, &caps)?;
+            assert_eq!(sink.delay_reporting, supported);
+            let config = Configuration {
+                rate: SampleRate::Hz48000,
+                channel_mode: ChannelMode::Stereo,
+                delay_reporting: sink.delay_reporting,
+            };
+            let body = configuration(sink.seid, config);
+            assert_eq!(&body[..2], &[8, LOCAL_SEID]);
+            assert_eq!(&body[2..], caps);
+            let (reply, _) = peer_reply(0, GET_CONFIGURATION, &[LOCAL_SEID], Some(config), true);
+            assert_eq!(&reply[2..], caps);
+        }
+        Ok(())
     }
 
     #[test]
     fn accepts_and_decodes_delay_report_for_active_endpoint() {
         let body = [LOCAL_SEID | 0x03, 0x08, 0x98];
         assert_eq!(parse_delay_report(DELAY_REPORT, &body), Some(2200));
-        let (reply, stopped) = peer_reply(
+        let (reply, action) = peer_reply(
             0x40,
             DELAY_REPORT,
             &body,
-            Some((SampleRate::Hz48000, ChannelMode::Stereo)),
+            Some(Configuration {
+                rate: SampleRate::Hz48000,
+                channel_mode: ChannelMode::Stereo,
+                delay_reporting: true,
+            }),
+            true,
         );
         assert_eq!(reply, [0x42, DELAY_REPORT]);
-        assert!(!stopped);
+        assert_eq!(action, PeerAction::Unchanged);
     }
 
     #[test]
-    fn peer_get_configuration_reports_the_negotiated_rate_not_the_rate_mask() {
-        let (caps, _) = peer_reply(
-            0,
-            GET_CAPABILITIES,
-            &[LOCAL_SEID],
-            Some((SampleRate::Hz88200, ChannelMode::DualChannel)),
-        );
-        let (all_caps, _) = peer_reply(
-            0,
-            GET_ALL_CAPABILITIES,
-            &[LOCAL_SEID],
-            Some((SampleRate::Hz88200, ChannelMode::DualChannel)),
-        );
-        let (config, _) = peer_reply(
-            0,
-            GET_CONFIGURATION,
-            &[LOCAL_SEID],
-            Some((SampleRate::Hz88200, ChannelMode::DualChannel)),
-        );
+    fn peer_get_configuration_reports_the_negotiated_rate_not_the_rate_mask() -> io::Result<()> {
+        let active = Some(Configuration {
+            rate: SampleRate::Hz88200,
+            channel_mode: ChannelMode::DualChannel,
+            delay_reporting: false,
+        });
+        let (caps, _) = peer_reply(0, GET_CAPABILITIES, &[LOCAL_SEID], active, true);
+        let (all_caps, _) = peer_reply(0, GET_ALL_CAPABILITIES, &[LOCAL_SEID], active, true);
+        let (config, _) = peer_reply(0, GET_CONFIGURATION, &[LOCAL_SEID], active, true);
         assert_eq!(
-            ldac_capabilities(&caps[2..]).unwrap(),
+            Sink::from_capabilities(4, false, &caps[2..])?.ldac,
             Some((0x3c, LOCAL_MODES))
         );
         assert_eq!(
-            ldac_capabilities(&all_caps[2..]).unwrap(),
+            Sink::from_capabilities(4, false, &all_caps[2..])?.ldac,
             Some((0x3c, LOCAL_MODES))
         );
         assert!(all_caps.ends_with(&[DELAY_REPORTING, 0]));
         assert_eq!(
-            ldac_capabilities(&config[2..]).unwrap(),
+            Sink::from_capabilities(4, false, &config[2..])?.ldac,
             Some((0x08, DUAL_CHANNEL))
         );
+        Ok(())
     }
 }

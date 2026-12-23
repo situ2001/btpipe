@@ -36,7 +36,7 @@ pub(super) fn render(
         let text = devices
             .error
             .as_deref()
-            .unwrap_or("No paired or connected Bluetooth devices.");
+            .unwrap_or("No paired Bluetooth Classic devices.");
         frame.render_widget(
             Paragraph::new(terminal_text(text))
                 .wrap(Wrap { trim: true })
@@ -56,17 +56,14 @@ pub(super) fn render(
             .as_deref()
             .is_some_and(|address| address == device.normalized_address());
         let status = if is_active && let Some(session) = active {
-            active_badge(session)
+            device_badge(session)
+        } else if device.connected {
+            Span::raw("● Connected").fg(Color::Green)
         } else {
-            match (device.connected, device.paired) {
-                (true, true) => Span::raw("● Connected").fg(Color::Green),
-                (true, false) => Span::raw("● Pair in Settings").fg(Color::Yellow),
-                (false, _) => Span::raw("○ Disconnected").fg(Color::DarkGray),
-            }
+            Span::raw("○ Disconnected").fg(Color::DarkGray)
         };
         let mut details = vec![status];
-        if !is_active
-            && last_takeover.is_some_and(|address| address == device.normalized_address())
+        if !is_active && last_takeover.is_some_and(|address| address == device.normalized_address())
         {
             details.push(Span::raw("  Last used").fg(ACCENT));
         }
@@ -85,17 +82,10 @@ pub(super) fn render(
     frame.render_stateful_widget(list, area, &mut devices.list);
 }
 
-fn active_badge(active: &Active) -> Span<'static> {
-    if active.operation == Operation::Probe {
-        return Span::raw("● Probing").fg(ACCENT);
-    }
-    match active.phase {
-        Phase::Sending if active.operation == Operation::Test => {
-            Span::raw("● Test tone").fg(Color::Green)
-        }
-        Phase::Sending => Span::raw("● Streaming").fg(Color::Green),
-        Phase::WaitingForAudio(_) => Span::raw("● Waiting for audio").fg(Color::Yellow),
-        Phase::Stopping => Span::raw("● Stopping").fg(Color::Yellow),
-        _ => Span::raw("● Connecting").fg(ACCENT),
+fn device_badge(active: &Active) -> Span<'static> {
+    match (active.operation, active.phase()) {
+        (Operation::Probe, _) => Span::raw("● Probing").fg(ACCENT),
+        (_, Phase::Configured | Phase::StartingTap) => Span::raw("● Connecting").fg(ACCENT),
+        _ => super::active_badge(active),
     }
 }

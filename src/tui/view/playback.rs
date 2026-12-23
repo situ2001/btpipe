@@ -58,6 +58,11 @@ pub(super) fn render(frame: &mut Frame, area: Rect, app: &App) {
             Span::raw(terminal_text(&device.address)).dark_gray(),
         ]);
         lines.push(Line::from(status));
+        if let Some(active) = &app.active
+            && let Phase::Reconnecting(reason) = active.phase()
+        {
+            lines.push(Line::from(terminal_text(reason)).fg(Color::Gray));
+        }
     } else {
         lines.push(Line::from(status_badge(app.active.as_ref())));
     }
@@ -85,7 +90,12 @@ pub(super) fn render(frame: &mut Frame, area: Rect, app: &App) {
                 .flatten()
         });
     let inner_width = area.width.saturating_sub(4);
-    lines.extend(settings::rows(sliders, editing, live_auto_kbps, inner_width));
+    lines.extend(settings::rows(
+        sliders,
+        editing,
+        live_auto_kbps,
+        inner_width,
+    ));
 
     if let Some(active) = &app.active {
         if active.applying_settings {
@@ -105,14 +115,17 @@ pub(super) fn render(frame: &mut Frame, area: Rect, app: &App) {
             ));
         }
         let mut runtime = Vec::new();
-        if matches!(active.phase, Phase::WaitingForAudio(Input::Hal))
+        if matches!(
+            active.phase(),
+            Phase::WaitingForAudio(Input::Hal) | Phase::Suspended
+        ) && matches!(active.options.input, Input::Hal)
             && !active.options.auto_output
         {
             runtime.push(
                 Line::from("  Select btpipe Output in Sound settings or your player.")
                     .fg(Color::Yellow),
             );
-        } else if matches!(active.phase, Phase::StartingTap) {
+        } else if matches!(active.phase(), Phase::StartingTap) {
             runtime.push(
                 Line::from("  Allow System Audio Recording if macOS asks.").fg(Color::Yellow),
             );
@@ -157,7 +170,7 @@ fn panel_chrome(app: &App) -> (&'static str, Color) {
         return (" Playback ", ACCENT);
     }
     let color = match &app.active {
-        Some(active) if matches!(active.phase, Phase::Sending) => Color::Green,
+        Some(active) if matches!(active.phase(), Phase::Sending) => Color::Green,
         Some(_) => ACCENT,
         None => Color::DarkGray,
     };
@@ -168,19 +181,7 @@ fn status_badge(active: Option<&Active>) -> Span<'static> {
     let Some(active) = active else {
         return Span::raw("○ Idle").fg(Color::DarkGray);
     };
-    let (label, color) = match (active.operation, active.phase) {
-        (Operation::Probe, _) => ("● Probing LDAC", ACCENT),
-        (_, Phase::Connecting) => ("● Connecting", ACCENT),
-        (_, Phase::Negotiating) => ("● Negotiating LDAC", ACCENT),
-        (_, Phase::Configured) => ("● Opening audio", ACCENT),
-        (_, Phase::StartingTap) => ("● Starting Process Tap", Color::Yellow),
-        (_, Phase::WaitingForAudio(_)) => ("● Waiting for audio", Color::Yellow),
-        (Operation::Test, Phase::Sending) => ("● Test tone", Color::Green),
-        (_, Phase::Sending) => ("● Streaming", Color::Green),
-        (_, Phase::Closed) => ("○ Stream closed", Color::Gray),
-        (_, Phase::Stopping) => ("● Stopping", Color::Yellow),
-    };
-    Span::raw(label).fg(color).bold()
+    super::active_badge(active).bold()
 }
 
 fn signal_path_line(active: &Active) -> Option<Line<'static>> {
@@ -212,10 +213,7 @@ fn signal_path_line(active: &Active) -> Option<Line<'static>> {
         ]);
     }
     if active.options.follow_rate {
-        spans.extend([
-            Span::raw(" · ").dark_gray(),
-            Span::raw("Auto").fg(ACCENT),
-        ]);
+        spans.extend([Span::raw(" · ").dark_gray(), Span::raw("Auto").fg(ACCENT)]);
     }
     Some(Line::from(spans))
 }
@@ -373,7 +371,10 @@ fn format_delay_ms(tenths_ms: u16) -> String {
 
 fn probe_lines(lines: &mut Vec<Line<'_>>, sinks: &[Sink]) {
     if sinks.is_empty() {
-        lines.push(labeled("Probe", Span::raw("No AVDTP endpoints").dark_gray()));
+        lines.push(labeled(
+            "Probe",
+            Span::raw("No AVDTP endpoints").dark_gray(),
+        ));
         return;
     }
     for sink in sinks {
@@ -433,8 +434,16 @@ mod tests {
         );
         let lines = level_meter_lines(&meter, 50);
         assert_eq!(lines.len(), 2);
-        let left_text: String = lines[0].spans.iter().map(|span| span.content.as_ref()).collect();
-        let right_text: String = lines[1].spans.iter().map(|span| span.content.as_ref()).collect();
+        let left_text: String = lines[0]
+            .spans
+            .iter()
+            .map(|span| span.content.as_ref())
+            .collect();
+        let right_text: String = lines[1]
+            .spans
+            .iter()
+            .map(|span| span.content.as_ref())
+            .collect();
         assert!(left_text.contains("Level"));
         assert!(left_text.contains("L "));
         assert!(left_text.contains("-4.2 dB"));
@@ -453,7 +462,13 @@ mod tests {
 
         let yellow_line = render_meter_channel("Level", "L", -10.0, -2.0, -2.0, 24, None);
         let red_line = render_meter_channel("Level", "L", -8.0, -0.5, -0.5, 24, None);
-        assert_eq!(yellow_line.spans.last().and_then(|span| span.style.fg), Some(Color::Yellow));
-        assert_eq!(red_line.spans.last().and_then(|span| span.style.fg), Some(Color::LightRed));
+        assert_eq!(
+            yellow_line.spans.last().and_then(|span| span.style.fg),
+            Some(Color::Yellow)
+        );
+        assert_eq!(
+            red_line.spans.last().and_then(|span| span.style.fg),
+            Some(Color::LightRed)
+        );
     }
 }

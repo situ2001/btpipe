@@ -4,7 +4,7 @@ use self::tap::ProcessTap;
 use super::{
     core_audio::status_error,
     hal::HalCapture,
-    pcm::{BlockBuffer, PcmBlock, SampleRate},
+    pcm::{BlockBuffer, CapturedBlock, SampleRate},
 };
 use serde::{Deserialize, Serialize};
 use std::{io, time::Instant};
@@ -83,12 +83,20 @@ impl SystemAudio {
             Source::Tap(tap) => tap.set_rate(f64::from(rate.hz()))?,
             Source::Hal(hal) => hal.set_rate(rate, sync_hal_rate)?,
         }
-        self.buffer.clear();
-        Ok(())
+        self.mark_discontinuity()
+    }
+
+    pub(crate) fn mark_discontinuity(&mut self) -> io::Result<()> {
+        self.buffer.mark_discontinuity();
+        match &mut self.source {
+            Source::Tap(tap) => tap.discard_buffered(),
+            Source::Hal(hal) => hal.discard_buffered(),
+        }
+        .map_err(|status| status_error("reset PCM converter", status))
     }
 
     /// Collect exactly one encoder block without padding short capture reads.
-    pub fn read_block(&mut self) -> io::Result<Option<&mut PcmBlock>> {
+    pub fn read_block(&mut self) -> io::Result<Option<CapturedBlock<'_>>> {
         let requested_frames = self.buffer.remaining_frames();
         let started = enabled!(Level::TRACE).then(Instant::now);
         let (input, result) = match &mut self.source {

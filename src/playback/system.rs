@@ -1,16 +1,15 @@
 use super::{
-    Event, StreamConfig, StreamOptions, VolumeState,
+    Control, Event, StreamOptions, VolumeState,
+    lifecycle::Lifecycle,
     link::PlaybackLink,
-    pipeline::{LiveTelemetry, Output, StreamInputs},
+    pipeline::{Output, StreamInputs},
     priority::raise_stream_thread_priority,
     remote::RemoteControl,
+    telemetry::StreamTrends,
 };
 use crate::{
-    audio::{
-        capture::{CaptureOptions, Input, SystemAudio},
-        pcm::SampleRate,
-    },
-    bluetooth::Backend,
+    audio::capture::{CaptureOptions, Input, SystemAudio},
+    bluetooth::transport_failed,
     stream_wake::{self, StreamWake},
 };
 use std::{
@@ -18,65 +17,115 @@ use std::{
     sync::mpsc::Receiver,
     time::{Duration, Instant},
 };
-use tracing::{info, warn};
+use tracing::warn;
 
 pub(crate) fn stream_system_audio(
     query: &str,
-    backend: Backend,
+    takeover: bool,
     input: Input,
     options: StreamOptions,
-    controls: &Receiver<StreamConfig>,
+    controls: &Receiver<Control>,
     report: &mut dyn FnMut(Event),
 ) -> io::Result<()> {
     input.preflight()?;
     raise_stream_thread_priority()?;
-    let wake = stream_wake::watch_stop(matches!(backend, Backend::ClassicXpc { .. }))?;
-    stream(
-        query,
-        backend,
-        input,
+    let wake = stream_wake::watch_stop()?;
+    recover(
         options,
-        controls,
-        wake.as_ref(),
         report,
+        |state, report| stream(query, takeover, input, state, controls, &wake, report),
+        wait_for_retry,
     )
-    .or_else(|error| {
-        if error.kind() == io::ErrorKind::Interrupted && stream_wake::stopping() {
-            Ok(())
-        } else {
-            Err(error)
+    .or_else(super::finish_on_stop)
+}
+
+// Only session state survives a disconnect. In particular, the HAL output
+// guard and the AVRCP worker must be dropped before waiting for the headset.
+struct StreamState {
+    options: StreamOptions,
+    sent: Duration,
+    trend_started: Option<Instant>,
+    lifecycle: Lifecycle,
+}
+
+fn recover(
+    options: StreamOptions,
+    report: &mut dyn FnMut(Event),
+    mut attempt: impl FnMut(&mut StreamState, &mut dyn FnMut(Event)) -> io::Result<()>,
+    mut wait: impl FnMut(Duration) -> io::Result<()>,
+) -> io::Result<()> {
+    let mut state = StreamState {
+        options,
+        sent: Duration::ZERO,
+        trend_started: None,
+        lifecycle: Lifecycle::new(),
+    };
+    stream_wake::check_stop()?;
+    report(Event::Connecting);
+    loop {
+        let result = attempt(&mut state, report);
+        let Err(error) = result else {
+            report(Event::Closed { sent: state.sent });
+            return Ok(());
+        };
+        stream_wake::check_stop()?;
+        if !options.reconnect || !transport_failed(&error) {
+            return Err(error);
         }
-    })
+        let Some(retry_in) = state.lifecycle.retry_after_transport_failure() else {
+            return Err(error);
+        };
+        report(Event::Reconnecting {
+            reason: error.to_string(),
+            retry_in,
+        });
+        wait(retry_in)?;
+        stream_wake::check_stop()?;
+    }
+}
+
+fn wait_for_retry(delay: Duration) -> io::Result<()> {
+    let deadline = Instant::now() + delay;
+    loop {
+        stream_wake::check_stop()?;
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Ok(());
+        }
+        std::thread::sleep(remaining.min(stream_wake::STOP_CHECK_INTERVAL));
+    }
 }
 
 fn stream(
     query: &str,
-    backend: Backend,
+    takeover: bool,
     input: Input,
-    options: StreamOptions,
-    controls: &Receiver<StreamConfig>,
-    wake: Option<&StreamWake>,
+    state: &mut StreamState,
+    controls: &Receiver<Control>,
+    wake: &StreamWake,
     report: &mut dyn FnMut(Event),
 ) -> io::Result<()> {
-    let mut link = PlaybackLink::connect(query, backend, report)?;
+    let mut link = PlaybackLink::connect(query, takeover, || {
+        state.lifecycle.connected();
+        report(Event::Negotiating);
+    })?;
+    let options = &mut state.options;
     let rates = link.available_rates();
     let modes = link.available_channel_modes();
     report(Event::AvailableRates(rates.clone()));
     report(Event::AvailableChannelModes(modes.clone()));
-    let mut config = options.config;
-    if !modes.is_empty() && !modes.contains(&config.channel_mode) {
-        config.channel_mode = modes[0];
+    if !modes.is_empty() && !modes.contains(&options.config.channel_mode) {
+        options.config.channel_mode = modes[0];
     }
     let follow_rate = options.follow_rate;
     let auto_output = options.auto_output;
     let mut capture: Option<SystemAudio> = None;
+    // Drop AVRCP and its volume listener before releasing the HAL device.
     let mut remote = None;
 
-    let mut trend_started: Option<Instant> = None;
-    let mut sent = Duration::ZERO;
-    let mut matched_initial_rate = false;
     loop {
-        let (next, duration) = link.with_stream(
+        let config = state.options.config;
+        let reconfigure = link.with_stream(
             config,
             report,
             |media, encoder, device, mut delay, report| {
@@ -101,65 +150,222 @@ fn stream(
                         )?)
                     }
                 };
-                if follow_rate && !matched_initial_rate {
-                    matched_initial_rate = true;
-                    if let Some(target) = SampleRate::from_hz(capture.source_rate_hz())
-                        && target != config.sample_rate
-                        && rates.contains(&target)
-                    {
-                        info!(
-                            source_rate_hz = target.hz(),
-                            "Matching initial source sample rate"
-                        );
-                        return Ok((
-                            Some(StreamConfig {
-                                sample_rate: target,
-                                ..config
-                            }),
-                            Duration::ZERO,
-                        ));
+                if starting_capture {
+                    let sync_hal_volume = matches!(input, Input::Hal);
+
+                    remote = RemoteControl::start(device, sync_hal_volume)
+                        .map_err(|error| warn!(%error, "Could not start Bluetooth AVRCP worker"))
+                        .ok();
+                    if sync_hal_volume && remote.is_none() {
+                        report(Event::VolumeChanged(VolumeState::Software));
                     }
                 }
-                let started = *trend_started.get_or_insert_with(Instant::now);
-                let telemetry = LiveTelemetry::new(input, sent, started, config.sample_rate);
+                let inputs = StreamInputs {
+                    input,
+                    controls,
+                    remote: remote.as_ref().map(|(_, receiver)| receiver),
+                    rates: &rates,
+                    modes: &modes,
+                    follow_rate,
+                };
+                if starting_capture
+                    && let Some(next) = inputs.follow_source(config, capture.source_rate_hz())
+                {
+                    state.options.config = next;
+                    return Ok(true);
+                }
+                let trends = state.options.output.telemetry.then(|| {
+                    let started = *state.trend_started.get_or_insert_with(Instant::now);
+                    StreamTrends::new(started, config.sample_rate)
+                });
                 report(Event::CaptureReady {
                     input,
                     source_rate_hz: capture.source_rate_hz(),
                 });
                 delay.flush(media.take_delay_report(), Some(capture), report);
-                if starting_capture {
-                    let sync_hal_volume = matches!(input, Input::Hal);
-                    if wake.is_some() {
-                        remote = RemoteControl::start(device, sync_hal_volume)
-                            .map_err(
-                                |error| warn!(%error, "Could not start Bluetooth AVRCP worker"),
-                            )
-                            .ok();
-                    }
-                    if sync_hal_volume && remote.is_none() {
-                        report(Event::VolumeChanged(VolumeState::Software));
-                    }
+                let mut output = Output::new(
+                    config,
+                    encoder,
+                    report,
+                    state.sent,
+                    state.options.output,
+                    trends,
+                    &mut state.lifecycle,
+                );
+                let result = output.run(media, capture, delay, wake, &inputs);
+                // Keep accepted live edits even if the next send or CLOSE fails.
+                state.sent = output.sent_duration();
+                state.options.config = output.config();
+                state.options.output.pause_awdl = output.pause_awdl();
+                if let Some(next) = result? {
+                    state.lifecycle.reconfigure();
+                    state.options.config = next;
+                    return Ok(true);
                 }
-                let mut output = Output::new(config, encoder, report, Some(telemetry));
-                output.run(
-                    media,
-                    capture,
-                    delay,
-                    wake,
-                    &StreamInputs {
-                        controls,
-                        remote: remote.as_ref().map(|(_, receiver)| receiver),
-                        rates: &rates,
-                        modes: &modes,
-                        follow_rate,
-                    },
-                )
+                Ok(false)
             },
         )?;
-        sent = duration;
-        let Some(next) = next else { break };
-        config = next;
+        if !reconfigure {
+            return Ok(());
+        }
     }
-    report(Event::Closed { sent });
-    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::audio::{
+        dsp::CrossfeedMode,
+        encoder::ldac::{BitDepth, Bitrate, BitrateMode, ChannelMode},
+        pcm::SampleRate,
+    };
+    use crate::playback::StreamConfig;
+    use std::io::ErrorKind;
+
+    fn options() -> StreamOptions {
+        StreamOptions {
+            reconnect: true,
+            ..StreamOptions::default()
+        }
+    }
+
+    #[test]
+    fn reconnects_only_for_transport_failures_after_connecting() {
+        for (enabled, connected, kind) in [
+            (false, true, ErrorKind::BrokenPipe),
+            (true, false, ErrorKind::TimedOut),
+            (true, true, ErrorKind::PermissionDenied),
+            (true, true, ErrorKind::NotFound),
+            (true, true, ErrorKind::Other),
+            (true, true, ErrorKind::InvalidData),
+            (true, true, ErrorKind::Interrupted),
+        ] {
+            let result = recover(
+                StreamOptions {
+                    reconnect: enabled,
+                    ..options()
+                },
+                &mut |_| {},
+                |state, _| {
+                    if connected {
+                        state.lifecycle.connected();
+                    }
+                    Err(kind.into())
+                },
+                |_| panic!("unexpected retry for {kind:?}"),
+            );
+            assert!(result.is_err_and(|error| error.kind() == kind));
+        }
+    }
+
+    #[test]
+    fn retries_back_off_until_capture_resumes_and_keep_live_settings() -> io::Result<()> {
+        let latest = StreamConfig {
+            sample_rate: SampleRate::Hz96000,
+            bit_depth: BitDepth::S24,
+            bitrate: BitrateMode::Fixed(Bitrate::SQ),
+            channel_mode: ChannelMode::DualChannel,
+            crossfeed: CrossfeedMode::Bs2b,
+        };
+        let mut waits = Vec::new();
+        let mut events = Vec::new();
+        let mut attempts = 0;
+        recover(
+            options(),
+            &mut |event| events.push(event),
+            |state, report| {
+                attempts += 1;
+                if attempts > 1 {
+                    assert_eq!(state.options.config, latest);
+                    assert_eq!(state.sent.as_secs(), 12);
+                }
+                if attempts == 2 {
+                    return Err(ErrorKind::ConnectionRefused.into());
+                }
+                state.lifecycle.connected();
+                report(Event::Negotiating);
+                match attempts {
+                    1 => {
+                        state.options.config = latest;
+                        state.sent = Duration::from_secs(12);
+                        Err(ErrorKind::BrokenPipe.into())
+                    }
+                    3..=5 => Err(ErrorKind::TimedOut.into()),
+                    6 => {
+                        state.lifecycle.output_ready(Instant::now());
+                        Err(ErrorKind::UnexpectedEof.into())
+                    }
+                    _ => Ok(()),
+                }
+            },
+            |delay| {
+                waits.push(delay.as_secs());
+                Ok(())
+            },
+        )?;
+        assert_eq!(waits, [1, 2, 4, 8, 8, 1]);
+        assert!(matches!(
+            events.as_slice(),
+            [
+                Event::Connecting,
+                Event::Negotiating,
+                Event::Reconnecting { .. },
+                Event::Reconnecting { .. },
+                Event::Negotiating,
+                ..
+            ]
+        ));
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| matches!(event, Event::Reconnecting { .. }))
+                .count(),
+            waits.len()
+        );
+        assert!(matches!(events.last(), Some(Event::Closed { sent }) if sent.as_secs() == 12));
+        Ok(())
+    }
+
+    #[test]
+    fn a_reopened_capture_follows_the_new_rate_and_keeps_live_settings() {
+        let (_, controls) = std::sync::mpsc::channel();
+        let inputs = StreamInputs {
+            input: Input::Tap,
+            controls: &controls,
+            remote: None,
+            rates: &SampleRate::OPTIONS,
+            modes: &ChannelMode::OPTIONS,
+            follow_rate: true,
+        };
+        let config = StreamConfig {
+            bitrate: BitrateMode::AutoSq,
+            crossfeed: CrossfeedMode::Bs2b,
+            ..StreamConfig::default()
+        };
+        assert_eq!(inputs.follow_source(config, 48000), None);
+        assert_eq!(
+            inputs.follow_source(config, 96000),
+            Some(StreamConfig {
+                sample_rate: SampleRate::Hz96000,
+                ..config
+            })
+        );
+    }
+
+    #[test]
+    fn stopping_during_backoff_never_opens_another_link() {
+        let mut attempts = 0;
+        let result = recover(
+            options(),
+            &mut |_| {},
+            |state, _| {
+                attempts += 1;
+                assert_eq!(attempts, 1);
+                state.lifecycle.connected();
+                Err(ErrorKind::NotConnected.into())
+            },
+            |_| Err(ErrorKind::Interrupted.into()),
+        );
+        assert!(result.is_err_and(|error| error.kind() == ErrorKind::Interrupted));
+    }
 }

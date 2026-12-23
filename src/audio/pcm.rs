@@ -42,7 +42,13 @@ impl SampleRate {
     }
 }
 
+pub(crate) struct CapturedBlock<'a> {
+    pub samples: &'a mut PcmBlock,
+    pub discontinuity: bool,
+}
+
 pub(super) struct BlockBuffer {
+    discontinuity: bool,
     block: PcmBlock,
     frames: usize,
 }
@@ -52,6 +58,7 @@ impl BlockBuffer {
         Self {
             block: [0.0; SAMPLES_PER_BLOCK],
             frames: 0,
+            discontinuity: false,
         }
     }
 
@@ -63,17 +70,21 @@ impl BlockBuffer {
         &mut self.block[self.frames * 2..]
     }
 
-    pub(super) fn clear(&mut self) {
+    pub(super) fn mark_discontinuity(&mut self) {
+        self.discontinuity = true;
         self.frames = 0;
     }
 
-    pub(super) fn finish_read(&mut self, frames: u32) -> Option<&mut PcmBlock> {
+    pub(super) fn finish_read(&mut self, frames: u32) -> Option<CapturedBlock<'_>> {
         self.frames += frames as usize;
         if self.frames < FRAMES_PER_BLOCK {
             return None;
         }
-        self.clear();
-        Some(&mut self.block)
+        self.frames = 0;
+        Some(CapturedBlock {
+            samples: &mut self.block,
+            discontinuity: std::mem::take(&mut self.discontinuity),
+        })
     }
 }
 
@@ -87,7 +98,7 @@ mod tests {
         buffer.remaining()[..4].fill(1.0);
         assert!(buffer.finish_read(2).is_none());
 
-        buffer.clear();
+        buffer.mark_discontinuity();
         buffer.remaining()[..2].fill(2.0);
         assert!(buffer.finish_read(1).is_none());
         assert_eq!(buffer.remaining_frames(), FRAMES_PER_BLOCK - 1);
@@ -98,8 +109,13 @@ mod tests {
         assert_eq!(
             buffer
                 .finish_read((FRAMES_PER_BLOCK - 1) as u32)
-                .map(|block| *block),
-            Some(expected)
+                .map(|block| (*block.samples, block.discontinuity)),
+            Some((expected, true))
+        );
+        assert!(
+            buffer
+                .finish_read(FRAMES_PER_BLOCK as u32)
+                .is_some_and(|block| !block.discontinuity)
         );
     }
 }

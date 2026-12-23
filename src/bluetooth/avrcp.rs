@@ -1,8 +1,13 @@
 use super::{
     REQUEST_TIMEOUT,
-    classic_xpc::{Channel, Role},
+    classic::{Channel, Role},
 };
-use std::{ffi::CStr, io, os::fd::BorrowedFd};
+use std::{
+    ffi::CStr,
+    io,
+    os::fd::BorrowedFd,
+    sync::{Arc, atomic::AtomicBool},
+};
 
 const AVCTP_PSM: u16 = 0x0017;
 const AVRCP_PROFILE: [u8; 2] = 0x110e_u16.to_be_bytes();
@@ -64,11 +69,13 @@ pub(crate) struct ControlChannel {
 }
 
 impl ControlChannel {
-    pub(crate) fn open(address: &CStr) -> io::Result<Self> {
-        let (channel, _) = Channel::open(address, AVCTP_PSM, Role::Avrcp, REQUEST_TIMEOUT)
-            .map_err(|error| {
-                io::Error::new(error.kind(), format!("open AVRCP control channel: {error}"))
-            })?;
+    pub(crate) fn open(address: &CStr, stopping: Arc<AtomicBool>) -> io::Result<Self> {
+        let (channel, _) =
+            Channel::open(address, AVCTP_PSM, Role::Avrcp(stopping), REQUEST_TIMEOUT).map_err(
+                |error| {
+                    io::Error::new(error.kind(), format!("open AVRCP control channel: {error}"))
+                },
+            )?;
         Ok(Self {
             channel,
             received: Vec::new(),
@@ -85,7 +92,10 @@ impl ControlChannel {
 
     pub(crate) fn read(&mut self) -> io::Result<()> {
         let mut bytes = [0; 4096];
-        let size = self.channel.read(&mut bytes, None)?;
+        let size = match self.channel.read(&mut bytes, None) {
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => return Ok(()),
+            result => result?,
+        };
         if size == 0 {
             return Err(io::Error::new(
                 io::ErrorKind::UnexpectedEof,
@@ -97,20 +107,33 @@ impl ControlChannel {
     }
 
     pub(crate) fn next_event(&mut self) -> io::Result<Option<AvrcpEvent>> {
-        while let Some(size) = packet_len(&self.received)? {
-            let packet: Vec<_> = self.received.drain(..size).collect();
-            if packet[0] & RESPONSE == 0 {
-                let (reply, media_key) = answer_peer_command(packet);
-                self.channel.send(&reply)?;
-                if let Some(key) = media_key {
-                    return Ok(Some(AvrcpEvent::MediaKey(key)));
-                }
-            } else if let Some(reply) = parse_reply(&packet)? {
-                return Ok(Some(AvrcpEvent::Volume(packet[0] >> 4, reply)));
-            }
-        }
-        Ok(None)
+        next_event(&mut self.received, |reply| self.channel.send(reply))
     }
+}
+
+fn next_event(
+    received: &mut Vec<u8>,
+    mut send: impl FnMut(&[u8]) -> io::Result<()>,
+) -> io::Result<Option<AvrcpEvent>> {
+    while let Some(size) = packet_len(received)? {
+        let packet: Vec<_> = received.drain(..size).collect();
+        // Framing is independent of the company and AVRCP PDU fragment type.
+        if packet.get(5) == Some(&VENDOR_DEPENDENT)
+            && (packet[6..9] != BLUETOOTH_SIG || packet[10] & 3 != 0)
+        {
+            continue;
+        }
+        if packet[0] & RESPONSE == 0 {
+            let (reply, media_key) = answer_peer_command(packet);
+            send(&reply)?;
+            if let Some(key) = media_key {
+                return Ok(Some(AvrcpEvent::MediaKey(key)));
+            }
+        } else if let Some(reply) = parse_reply(&packet) {
+            return Ok(Some(AvrcpEvent::Volume(packet[0] >> 4, reply)));
+        }
+    }
+    Ok(None)
 }
 
 fn encode_volume_command(label: u8, request: VolumeCommand) -> Vec<u8> {
@@ -145,7 +168,7 @@ fn invalid_packet(message: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message)
 }
 
-// The Classic XPC descriptor is a byte stream. The supported AV/C opcodes
+// The Classic descriptor is a byte stream. The supported AV/C opcodes
 // carry a fixed operand size or a length field after the single AVCTP header.
 fn packet_len(bytes: &[u8]) -> io::Result<Option<usize>> {
     if bytes.len() < 3 {
@@ -153,17 +176,17 @@ fn packet_len(bytes: &[u8]) -> io::Result<Option<usize>> {
     }
     if bytes[0] & 0x0c != 0 {
         return Err(invalid_packet(
-            "fragmented AVCTP packets are unsupported by Classic XPC framing",
+            "fragmented AVCTP packets are unsupported by Classic framing",
         ));
-    }
-    if bytes[1..3] != AVRCP_PROFILE {
-        return Err(invalid_packet("unexpected AVCTP profile ID"));
     }
     if bytes[0] & 1 != 0 {
         if bytes[0] & RESPONSE != 0 {
             return Ok(Some(3));
         }
         return Err(invalid_packet("unexpected AVCTP invalid-profile command"));
+    }
+    if bytes[1..3] != AVRCP_PROFILE {
+        return Err(invalid_packet("unexpected AVCTP profile ID"));
     }
     let Some(&opcode) = bytes.get(5) else {
         return Ok(None);
@@ -173,9 +196,6 @@ fn packet_len(bytes: &[u8]) -> io::Result<Option<usize>> {
             let Some(length) = bytes.get(11..13) else {
                 return Ok(None);
             };
-            if bytes[6..9] != BLUETOOTH_SIG || bytes[10] & 3 != 0 {
-                return Err(invalid_packet("unsupported AVRCP vendor packet"));
-            }
             13 + usize::from(u16::from_be_bytes([length[0], length[1]]))
         }
         UNIT_INFO | SUBUNIT_INFO => 11,
@@ -230,29 +250,29 @@ fn answer_peer_command(mut packet: Vec<u8>) -> (Vec<u8>, Option<MediaKey>) {
     (packet, None)
 }
 
-fn parse_reply(packet: &[u8]) -> io::Result<Option<VolumeReply>> {
+fn parse_reply(packet: &[u8]) -> Option<VolumeReply> {
     if packet[0] & 1 != 0 {
-        return Ok(Some(VolumeReply::Rejected));
+        return (packet[1..3] == AVRCP_PROFILE).then_some(VolumeReply::Rejected);
     }
     if packet[5] != VENDOR_DEPENDENT
         || !matches!(packet[9], REGISTER_NOTIFICATION | SET_ABSOLUTE_VOLUME)
     {
-        return Ok(None);
+        return None;
     }
     let response = packet[3] & 0x0f;
     let params = &packet[13..];
     match (packet[9], response, params) {
         (REGISTER_NOTIFICATION, INTERIM, [VOLUME_CHANGED, volume]) => {
-            Ok(Some(VolumeReply::Interim(volume & MAX_VOLUME)))
+            Some(VolumeReply::Interim(volume & MAX_VOLUME))
         }
         (REGISTER_NOTIFICATION, CHANGED, [VOLUME_CHANGED, volume]) => {
-            Ok(Some(VolumeReply::Changed(volume & MAX_VOLUME)))
+            Some(VolumeReply::Changed(volume & MAX_VOLUME))
         }
-        (SET_ABSOLUTE_VOLUME, ACCEPTED, [volume]) => {
-            Ok(Some(VolumeReply::Set(volume & MAX_VOLUME)))
-        }
-        (_, NOT_IMPLEMENTED | 0x0a, _) => Ok(Some(VolumeReply::Rejected)),
-        _ => Err(invalid_packet("unexpected AVRCP volume response")),
+        (REGISTER_NOTIFICATION, INTERIM | CHANGED, [event, ..]) if *event != VOLUME_CHANGED => None,
+        (SET_ABSOLUTE_VOLUME, ACCEPTED, [volume]) => Some(VolumeReply::Set(volume & MAX_VOLUME)),
+        // Framing is intact. Fail only the matching volume transaction so
+        // the next packet can still deliver a media key.
+        _ => Some(VolumeReply::Rejected),
     }
 }
 
@@ -303,9 +323,53 @@ mod tests {
             VolumeReply::Set(80),
         ] {
             let length = packet_len(&received)?.unwrap();
-            assert_eq!(parse_reply(&received[..length])?, Some(reply));
+            assert_eq!(parse_reply(&received[..length]), Some(reply));
             received.drain(..length);
         }
+        assert!(received.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn skips_unrelated_and_fragmented_vendor_packets_before_a_media_key() -> io::Result<()> {
+        let mut vendor = command(1, ACCEPTED, SET_ABSOLUTE_VOLUME, &[78]);
+        vendor[0] |= RESPONSE;
+        vendor[8] = 0xff;
+        let mut received = vendor[..12].to_vec();
+        assert_eq!(
+            next_event(&mut received, |_| panic!("unexpected reply"))?,
+            None
+        );
+        received.extend_from_slice(&vendor[12..]);
+        vendor[8] = BLUETOOTH_SIG[2];
+        for fragment in [1, 2, 3] {
+            vendor[10] = fragment;
+            received.extend_from_slice(&vendor);
+        }
+        let mut unrelated = command(2, CHANGED, REGISTER_NOTIFICATION, &[0x01, 1]);
+        unrelated[0] |= RESPONSE;
+        received.extend(unrelated);
+        received.extend([0x03, 0x12, 0x34]);
+        let mut rejected = command(3, NOT_IMPLEMENTED, REGISTER_NOTIFICATION, &[]);
+        rejected[0] |= RESPONSE;
+        received.extend(rejected);
+        let mut malformed = command(4, ACCEPTED, SET_ABSOLUTE_VOLUME, &[]);
+        malformed[0] |= RESPONSE;
+        received.extend(malformed);
+        received.extend([0x50, 0x11, 0x0e, 0, PANEL, PASS_THROUGH, OP_PLAY, 0]);
+        assert_eq!(
+            next_event(&mut received, |_| panic!("unexpected reply"))?,
+            Some(AvrcpEvent::Volume(3, VolumeReply::Rejected))
+        );
+        assert_eq!(
+            next_event(&mut received, |_| panic!("unexpected reply"))?,
+            Some(AvrcpEvent::Volume(4, VolumeReply::Rejected))
+        );
+        let event = next_event(&mut received, |reply| {
+            assert_eq!(reply[5], PASS_THROUGH);
+            Ok(())
+        })?;
+        assert_eq!(event, Some(AvrcpEvent::MediaKey(MediaKey::Play)));
         assert!(received.is_empty());
         Ok(())
     }

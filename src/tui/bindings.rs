@@ -6,16 +6,18 @@ pub(super) enum Context {
     Devices,
     Takeover,
     DevicesUnavailable,
+    NoDevices,
     Starting,
+    Reconnecting,
     Streaming,
     Busy,
     MoreActions,
     Menu,
     Settings,
     SettingsDirty,
-    HalDialog,
-    HalDialogChoices,
-    ApplyingHal,
+    Dialog,
+    DialogChoices,
+    Applying,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -27,6 +29,7 @@ pub(super) enum Action {
     StartStream,
     StopStream,
     OpenMenu,
+    StutterHelp,
     MoveMenu(isize),
     ChooseMenuItem,
     CloseMenu,
@@ -35,19 +38,31 @@ pub(super) enum Action {
     RefreshDevices,
     OpenSettings,
     ToggleAutoOutput,
+    ToggleAutoReconnect,
     ToggleFollowRate,
+    TogglePauseAwdl,
     ToggleTakeover,
     SwitchInput,
-    SwitchBackend,
     ManageHal,
+    ManageAwdl,
     MoveSetting(isize),
     AdjustSetting(isize),
     ApplySettings,
     CancelSettings,
-    MoveHalChoice(isize),
-    ConfirmHal,
-    CloseHal,
+    MoveChoice(isize),
+    ConfirmChoice,
+    CloseDialog,
 }
+
+pub(super) const HELP_LABEL: &str = "Audio stuttering?";
+pub(super) const HELP_CONTEXTS: &[Context] = &[
+    Context::Devices,
+    Context::Takeover,
+    Context::NoDevices,
+    Context::DevicesUnavailable,
+    Context::Streaming,
+    Context::Settings,
+];
 
 pub(super) fn registry() -> Registry<Context, Action> {
     use Action as Act;
@@ -57,6 +72,14 @@ pub(super) fn registry() -> Registry<Context, Action> {
 
     let mut registry = Registry::new();
     registry.register(Global, "Quit", [(Key::control('c'), Act::Quit)]);
+
+    for &context in HELP_CONTEXTS {
+        registry.register(
+            Local(context),
+            HELP_LABEL,
+            [(KeyCode::Char('?'), Act::StutterHelp)],
+        );
+    }
 
     for context in [At::Devices, At::Takeover, At::DevicesUnavailable] {
         registry.register(
@@ -71,12 +94,18 @@ pub(super) fn registry() -> Registry<Context, Action> {
         "Take over & start",
         [(Enter, Act::StartStream)],
     );
-    registry.register(Local(At::Starting), "Stop", [(Enter, Act::StopStream)]);
-    registry.register(Local(At::Streaming), "Stop", [(Enter, Act::StopStream)]);
-    for context in [At::Devices, At::Takeover, At::DevicesUnavailable, At::Streaming] {
+    for context in [At::Starting, At::Streaming, At::Reconnecting] {
+        registry.register(Local(context), "Stop", [(Enter, Act::StopStream)]);
+    }
+    for context in [
+        At::Devices,
+        At::Takeover,
+        At::DevicesUnavailable,
+        At::Streaming,
+    ] {
         registry.register(Local(context), "Settings", [(Tab, Act::SwitchFocus)]);
     }
-    for context in [At::Starting, At::Busy] {
+    for context in [At::Starting, At::Busy, At::NoDevices] {
         registry.register(Local(context), "More actions", [(Tab, Act::SwitchFocus)]);
     }
 
@@ -128,13 +157,13 @@ pub(super) fn registry() -> Registry<Context, Action> {
     );
 
     registry.register(
-        Local(At::HalDialogChoices),
+        Local(At::DialogChoices),
         "Select",
-        [(Up, Act::MoveHalChoice(-1)), (Down, Act::MoveHalChoice(1))],
+        [(Up, Act::MoveChoice(-1)), (Down, Act::MoveChoice(1))],
     );
-    for context in [At::HalDialog, At::HalDialogChoices] {
-        registry.register(Local(context), "Confirm", [(Enter, Act::ConfirmHal)]);
-        registry.register(Local(context), "Back", [(Esc, Act::CloseHal)]);
+    for context in [At::Dialog, At::DialogChoices] {
+        registry.register(Local(context), "Confirm", [(Enter, Act::ConfirmChoice)]);
+        registry.register(Local(context), "Back", [(Esc, Act::CloseDialog)]);
     }
     registry
 }
@@ -154,6 +183,7 @@ mod tests {
             (Context::Devices, Some(Action::StartStream), None),
             (Context::DevicesUnavailable, None, None),
             (Context::Starting, Some(Action::StopStream), None),
+            (Context::Reconnecting, Some(Action::StopStream), None),
             (Context::Streaming, Some(Action::StopStream), None),
             (
                 Context::MoreActions,
@@ -172,27 +202,27 @@ mod tests {
                 Some(Action::CancelSettings),
             ),
             (
-                Context::HalDialog,
-                Some(Action::ConfirmHal),
-                Some(Action::CloseHal),
+                Context::Dialog,
+                Some(Action::ConfirmChoice),
+                Some(Action::CloseDialog),
             ),
             (
-                Context::HalDialogChoices,
-                Some(Action::ConfirmHal),
-                Some(Action::CloseHal),
+                Context::DialogChoices,
+                Some(Action::ConfirmChoice),
+                Some(Action::CloseDialog),
             ),
-            (Context::ApplyingHal, None, None),
+            (Context::Applying, None, None),
         ] {
             assert_eq!(registry.resolve(context, enter), enter_action);
             assert_eq!(registry.resolve(context, escape), escape_action);
         }
         assert_eq!(
-            registry.resolve(Context::HalDialog, KeyEvent::from(KeyCode::Down)),
+            registry.resolve(Context::Dialog, KeyEvent::from(KeyCode::Down)),
             None
         );
         assert_eq!(
-            registry.resolve(Context::HalDialogChoices, KeyEvent::from(KeyCode::Down)),
-            Some(Action::MoveHalChoice(1))
+            registry.resolve(Context::DialogChoices, KeyEvent::from(KeyCode::Down)),
+            Some(Action::MoveChoice(1))
         );
     }
 
@@ -205,7 +235,12 @@ mod tests {
         for context in [Context::Devices, Context::Settings, Context::MoreActions] {
             assert_eq!(registry.resolve(context, tab), Some(Action::SwitchFocus));
         }
-        for context in [Context::Menu, Context::SettingsDirty, Context::ApplyingHal] {
+        for context in [
+            Context::Menu,
+            Context::SettingsDirty,
+            Context::Applying,
+            Context::Reconnecting,
+        ] {
             assert_eq!(registry.resolve(context, tab), None);
             assert_eq!(registry.resolve(context, quit), Some(Action::Quit));
         }

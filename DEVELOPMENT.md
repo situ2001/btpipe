@@ -24,8 +24,8 @@ Before running `stream` with the default HAL input, launch the TUI with `cargo r
 ```sh
 cargo run --release
 cargo run --release -- list
-cargo run --release -- stream --xpc --takeover 'Your headset'
-cargo run --release -- test --xpc --takeover 'Your headset'
+cargo run --release -- stream --takeover 'Your headset'
+cargo run --release -- test --takeover 'Your headset'
 ```
 
 `cargo package --locked` builds from the extracted `.crate` to verify that the package contains the sources for both the CLI and the HAL driver.
@@ -36,17 +36,20 @@ cargo run --release -- test --xpc --takeover 'Your headset'
 cargo clippy --all-targets -- -D warnings
 bash scripts/build-hal.sh clippy
 cargo test
+bash scripts/build-hal.sh test
 ```
 
 Enable trace logging for CLI subcommands via `RUST_LOG`:
 
 ```sh
-RUST_LOG=btpipe=trace cargo run --release -- stream --xpc --takeover 'Your headset'
+RUST_LOG=btpipe=trace cargo run --release -- stream --takeover 'Your headset'
 ```
 
 ## Update the Homebrew bottle
 
-Updates to `main` run **Homebrew bottle** using the Formula in [situ2001/homebrew-tap](https://github.com/situ2001/homebrew-tap). The workflow pins the source commit, builds a bottle, and pushes the updated Formula and archive together to a tap branch. The tap opens a PR after verifying that the bottle installs on macOS 15 and 26.
+Pushes to `main` run **Homebrew bottle** unless all changes are confined to `README.md`, `DEVELOPMENT.md`, `assets/**`, or `.github/workflows/macos.yml`. Publication runs are serialized separately from manual previews.
+
+The workflow uses the Formula in [situ2001/homebrew-tap](https://github.com/situ2001/homebrew-tap). It pins the source commit, builds a bottle, and pushes the updated Formula and archive together to a tap branch. The tap opens a PR after verifying that the bottle installs on macOS 15 and 26.
 
 To try a Formula change, run **Homebrew bottle** with the tap branch as `tap_ref` and download the `btpipe-homebrew-bottle` artifact. Enable `publish` to send the result to the tap. Publication requires a source commit on `main`.
 

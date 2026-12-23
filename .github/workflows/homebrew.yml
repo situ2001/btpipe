@@ -3,6 +3,11 @@ name: Homebrew bottle
 on:
   push:
     branches: [main]
+    paths-ignore:
+      - README.md
+      - DEVELOPMENT.md
+      - 'assets/**'
+      - .github/workflows/macos.yml
   workflow_dispatch:
     inputs:
       tap_ref:
@@ -16,6 +21,10 @@ on:
         description: Send the update to the tap after a successful build
         type: boolean
         default: false
+
+concurrency:
+  group: homebrew-bottle-${{ github.event_name == 'workflow_dispatch' && !inputs.publish && 'preview' || 'publish' }}
+  queue: max
 
 permissions:
   contents: read

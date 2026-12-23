@@ -40,8 +40,8 @@ use coreaudio_sys::{
     kAudioDevicePropertyZeroTimeStampPeriod as ZERO_TIMESTAMP_PERIOD,
     kAudioDeviceTransportTypeVirtual as VIRTUAL_TRANSPORT, kAudioDeviceUnsupportedFormatError,
     kAudioFormatFlagIsFloat, kAudioFormatFlagIsPacked, kAudioFormatFlagsNativeEndian,
-    kAudioFormatLinearPCM, kAudioHardwareBadPropertySizeError, kAudioHardwareUnknownPropertyError,
-    kAudioLevelControlClassID as LEVEL_CONTROL_CLASS,
+    kAudioFormatLinearPCM, kAudioHardwareBadPropertySizeError, kAudioHardwareNotReadyError,
+    kAudioHardwareUnknownPropertyError, kAudioLevelControlClassID as LEVEL_CONTROL_CLASS,
     kAudioLevelControlPropertyConvertDecibelsToScalar as DECIBELS_TO_SCALAR,
     kAudioLevelControlPropertyConvertScalarToDecibels as SCALAR_TO_DECIBELS,
     kAudioLevelControlPropertyDecibelRange as VOLUME_RANGE,
@@ -412,7 +412,7 @@ impl Property {
                     (requested as u32).clamp(10, 20_000)
                 };
                 if LATENCY_TENTHS_MS.swap(next, Relaxed) != next {
-                    notify(DEVICE, &[DEVICE_LATENCY]);
+                    notify_latency();
                 }
             }
             Self::Rate => {
@@ -427,7 +427,7 @@ impl Property {
             Self::StreamActive => {
                 let active = input.read::<u32>()? != 0;
                 if STREAM_ENABLED.swap(active, Relaxed) != active {
-                    notify(STREAM, &[STREAM_ACTIVE]);
+                    notify(STREAM, GLOBAL, &[STREAM_ACTIVE]);
                 }
             }
             Self::Format => {
@@ -455,7 +455,7 @@ impl Property {
             Self::Mute => {
                 let muted = input.read::<u32>()? != 0;
                 if MUTED.swap(muted, Relaxed) != muted {
-                    notify(MUTE, &[BOOLEAN_VALUE]);
+                    notify(MUTE, GLOBAL, &[BOOLEAN_VALUE]);
                 }
             }
             _ => return Err(ILLEGAL_OPERATION),
@@ -496,8 +496,12 @@ fn set_scalar(value: f32) -> Result<(), OSStatus> {
     Ok(())
 }
 
+pub(super) fn notify_latency() {
+    notify(DEVICE, OUTPUT, &[DEVICE_LATENCY]);
+}
+
 fn notify_volume() {
-    notify(VOLUME, &[VOLUME_SCALAR, VOLUME_DECIBELS]);
+    notify(VOLUME, GLOBAL, &[VOLUME_SCALAR, VOLUME_DECIBELS]);
 }
 
 fn hardware_volume_snapshot() -> CFTypeRef {
@@ -559,30 +563,38 @@ fn pcm_chunk(pid: pid_t, qualifier: Input) -> Result<CFDataRef, OSStatus> {
     let cursor = qualifier
         .cf_number::<i64>(kCFNumberSInt64Type as CFNumberType)
         .unwrap_or(-1);
-    let snapshot = PCM.snapshot(cursor);
-    let mut header = snapshot.header(None);
+    const ATTEMPTS: usize = 3;
     let header_size = size_of::<ChunkHeader>();
-    let len = header_size + header.frames as usize * FRAME_BYTES;
-
-    // SAFETY: The new CFData is exclusively owned here. Each byte pointer is
-    // obtained after setting the length, which includes the header and any PCM.
-    unsafe {
-        let data = CFDataCreateMutable(null(), len as CFIndex);
-        if data.is_null() {
-            return Err(UNSPECIFIED_ERROR);
+    let mut data: coreaudio_sys::CFMutableDataRef = null_mut();
+    for _ in 0..ATTEMPTS {
+        let Some(snapshot) = PCM.snapshot(cursor) else {
+            continue;
+        };
+        let header = snapshot.header();
+        let len = header_size + header.frames as usize * FRAME_BYTES;
+        // SAFETY: We exclusively own this growable CFData until a successful copy.
+        // Resizing can move its storage, so obtain the pointer on each attempt.
+        unsafe {
+            if data.is_null() {
+                data = CFDataCreateMutable(null(), 0);
+                if data.is_null() {
+                    return Err(UNSPECIFIED_ERROR);
+                }
+            }
+            CFDataSetLength(data, len as CFIndex);
+            let bytes = CFDataGetMutableBytePtr(data);
+            let samples = slice::from_raw_parts_mut(bytes.add(header_size), len - header_size);
+            if PCM.copy(&snapshot, samples) {
+                bytes.cast::<ChunkHeader>().write_unaligned(header);
+                return Ok(data);
+            }
         }
-        CFDataSetLength(data, len as CFIndex);
-        let mut bytes = CFDataGetMutableBytePtr(data);
-
-        let samples = slice::from_raw_parts_mut(bytes.add(header_size), len - header_size);
-        if !PCM.copy(&snapshot, samples) {
-            header = snapshot.header(Some(cursor));
-            CFDataSetLength(data, header_size as CFIndex);
-            bytes = CFDataGetMutableBytePtr(data);
-        }
-        bytes.cast::<ChunkHeader>().write_unaligned(header);
-        Ok(data)
     }
+    if !data.is_null() {
+        // SAFETY: No successful copy transferred the owned reference to the caller.
+        unsafe { CFRelease(data.cast()) };
+    }
+    Err(kAudioHardwareNotReadyError as OSStatus)
 }
 
 // The HAL owns the buffers for the duration of each callback. Their sizes and

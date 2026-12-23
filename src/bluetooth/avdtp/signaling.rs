@@ -1,7 +1,5 @@
-use super::{
-    super::{classic_xpc, public::PublicChannel},
-    wire::stream_packet_len,
-};
+use super::{super::classic, wire::stream_packet_len};
+use crate::stream_wake;
 use std::{
     io,
     os::fd::BorrowedFd,
@@ -9,39 +7,18 @@ use std::{
 };
 
 pub(super) trait Signaling {
-    fn send(&self, packet: &[u8]) -> io::Result<()>;
+    fn send(&self, packet: &[u8], mode: classic::SignalWrite) -> io::Result<()>;
     fn receive(&mut self, buffer: &mut [u8], timeout: Duration) -> io::Result<Option<usize>>;
 }
 
-pub(super) struct PublicSocket {
-    channel: PublicChannel,
-    mtu: u16,
-}
-
-impl PublicSocket {
-    pub(super) fn new(channel: PublicChannel, mtu: u16) -> Self {
-        Self { channel, mtu }
-    }
-}
-
-impl Signaling for PublicSocket {
-    fn send(&self, packet: &[u8]) -> io::Result<()> {
-        self.channel.send(packet, packet_length(packet, self.mtu)?)
-    }
-
-    fn receive(&mut self, buffer: &mut [u8], timeout: Duration) -> io::Result<Option<usize>> {
-        self.channel.receive(buffer, timeout)
-    }
-}
-
 pub(super) struct ClassicSignaling {
-    channel: classic_xpc::Channel,
+    channel: classic::Channel,
     mtu: u16,
     frames: StreamFrames,
 }
 
 impl ClassicSignaling {
-    pub(super) fn new(channel: classic_xpc::Channel, mtu: u16) -> Self {
+    pub(super) fn new(channel: classic::Channel, mtu: u16) -> Self {
         Self {
             channel,
             mtu,
@@ -58,15 +35,15 @@ impl ClassicSignaling {
     }
 
     pub(super) fn try_send(&self, packet: &[u8]) -> io::Result<bool> {
-        packet_length(packet, self.mtu)?;
+        check_mtu(packet, self.mtu)?;
         self.channel.try_send_ready(packet)
     }
 }
 
 impl Signaling for ClassicSignaling {
-    fn send(&self, packet: &[u8]) -> io::Result<()> {
-        packet_length(packet, self.mtu)?;
-        self.channel.send(packet)
+    fn send(&self, packet: &[u8], mode: classic::SignalWrite) -> io::Result<()> {
+        check_mtu(packet, self.mtu)?;
+        self.channel.send_signal(packet, mode)
     }
 
     fn receive(&mut self, buffer: &mut [u8], timeout: Duration) -> io::Result<Option<usize>> {
@@ -76,11 +53,11 @@ impl Signaling for ClassicSignaling {
     }
 }
 
-pub(super) fn packet_length(packet: &[u8], mtu: u16) -> io::Result<u16> {
-    u16::try_from(packet.len())
-        .ok()
-        .filter(|&length| length <= mtu)
-        .ok_or_else(|| io::Error::other("packet exceeds outgoing L2CAP MTU"))
+fn check_mtu(packet: &[u8], mtu: u16) -> io::Result<()> {
+    if packet.len() > usize::from(mtu) {
+        return Err(io::Error::other("packet exceeds outgoing L2CAP MTU"));
+    }
+    Ok(())
 }
 
 #[derive(Default)]
@@ -110,11 +87,12 @@ impl StreamFrames {
             if remaining.is_zero() && !timeout.is_zero() {
                 return Ok(None);
             }
-            match read(&mut chunk, remaining) {
+            let slice = remaining.min(stream_wake::STOP_CHECK_INTERVAL);
+            match read(&mut chunk, slice) {
                 Ok(0) => {
                     return Err(io::Error::new(
                         io::ErrorKind::UnexpectedEof,
-                        "Classic XPC L2CAP channel closed",
+                        "Classic L2CAP channel closed",
                     ));
                 }
                 Ok(length) => self.pending.extend_from_slice(&chunk[..length]),
@@ -124,9 +102,14 @@ impl StreamFrames {
                         io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
                     ) =>
                 {
-                    return Ok(None);
+                    stream_wake::check_stop()?;
+                    if slice == remaining {
+                        return Ok(None);
+                    }
                 }
-                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => {
+                    stream_wake::check_stop()?
+                }
                 Err(error) => return Err(error),
             }
         }
@@ -154,7 +137,7 @@ mod tests {
 
         let read = |chunk: &mut [u8], remaining: Duration| {
             assert!(remaining.is_zero());
-            classic_xpc::read_ready(stream.as_fd(), chunk)
+            classic::read_ready(stream.as_fd(), chunk)
         };
         peer.write_all(&report[..3])?;
         let start = Instant::now();

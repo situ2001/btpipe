@@ -158,7 +158,11 @@ mod tests {
         );
         assert!(trends.has_samples());
         assert_eq!(
-            trends.newest_first().next().flatten().map(|entry| entry.second),
+            trends
+                .newest_first()
+                .next()
+                .flatten()
+                .map(|entry| entry.second),
             Some(3)
         );
     }

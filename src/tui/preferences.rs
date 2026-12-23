@@ -1,122 +1,115 @@
-use crate::playback::StreamConfig;
-use objc2::AnyThread;
-use objc2_foundation::{NSString, NSUserDefaults};
+mod profile;
+mod store;
+
+use super::settings::Slider;
+use crate::{audio::capture::Input, playback::StreamConfig};
 use std::{collections::HashMap, io};
+use store::Store;
 
-const SUITE: &str = "dev.btpipe.tui";
-const LAST_TAKEOVER: &str = "lastTakeoverAddress";
-const DEVICE_PROFILES: &str = "deviceProfiles";
-const FOLLOW_SOURCE_RATE: &str = "followSourceRate";
-const AUTO_OUTPUT_ROUTE: &str = "autoOutputRoute";
-
-pub(super) struct Preferences(objc2::rc::Retained<NSUserDefaults>);
+pub(super) struct Preferences {
+    store: Store,
+    profiles: HashMap<String, StreamConfig>,
+    stream: StreamConfig,
+    pub(super) input: Input,
+    pub(super) takeover: bool,
+    last_takeover: Option<String>,
+    follow_rate: bool,
+    auto_output: bool,
+    reconnect: bool,
+    pause_awdl: bool,
+}
 
 impl Preferences {
     pub(super) fn open() -> io::Result<Self> {
-        NSUserDefaults::initWithSuiteName(NSUserDefaults::alloc(), Some(&NSString::from_str(SUITE)))
-            .map(Self)
-            .ok_or_else(|| io::Error::other("could not open btpipe preferences"))
+        Ok(Self::load(Store::open()?))
     }
 
-    pub(super) fn last_takeover(&self) -> Option<String> {
-        self.0
-            .stringForKey(&NSString::from_str(LAST_TAKEOVER))
-            .map(|value| value.to_string())
-    }
-
-    pub(super) fn remember_takeover(&self, address: &str) {
-        let address = NSString::from_str(address);
-        // SAFETY: NSString is a supported property-list value for user preferences.
-        unsafe {
-            self.0
-                .setObject_forKey(Some(&address), &NSString::from_str(LAST_TAKEOVER))
-        };
-    }
-
-    pub(super) fn load_device_profiles(&self) -> HashMap<String, StreamConfig> {
-        self.0
-            .stringForKey(&NSString::from_str(DEVICE_PROFILES))
-            .map(|value| decode_profiles(&value.to_string()))
-            .unwrap_or_default()
-    }
-
-    pub(super) fn save_device_profiles(&self, profiles: &HashMap<String, StreamConfig>) {
-        if let Some(encoded) = encode_profiles(profiles) {
-            let value = NSString::from_str(&encoded);
-            // SAFETY: NSString is a supported property-list value for user preferences.
-            unsafe {
-                self.0
-                    .setObject_forKey(Some(&value), &NSString::from_str(DEVICE_PROFILES))
-            };
+    fn load(store: Store) -> Self {
+        Self {
+            profiles: store.load_device_profiles(),
+            stream: StreamConfig::default(),
+            input: Input::Hal,
+            takeover: true,
+            last_takeover: store.last_takeover(),
+            follow_rate: store.follow_source_rate(),
+            auto_output: store.auto_output(),
+            reconnect: store.auto_reconnect(),
+            pause_awdl: store.pause_awdl(),
+            store,
         }
     }
 
-    pub(super) fn follow_source_rate(&self) -> bool {
-        self.0
-            .boolForKey(&NSString::from_str(FOLLOW_SOURCE_RATE))
+    pub(super) fn last_takeover(&self) -> Option<&str> {
+        self.last_takeover.as_deref()
     }
 
-    pub(super) fn set_follow_source_rate(&self, enabled: bool) {
-        self.0
-            .setBool_forKey(enabled, &NSString::from_str(FOLLOW_SOURCE_RATE));
+    pub(super) fn remember_takeover(&mut self, address: String) {
+        self.store.remember_takeover(&address);
+        self.last_takeover = Some(address);
+    }
+
+    pub(super) fn stream_for(&self, address: Option<&str>) -> StreamConfig {
+        address
+            .and_then(|key| self.profiles.get(key))
+            .copied()
+            .unwrap_or(self.stream)
+    }
+
+    pub(super) fn adjust(&mut self, address: Option<String>, slider: Slider, draft: StreamConfig) {
+        slider.copy_value(draft, &mut self.stream);
+        if let Some(address) = address {
+            let mut config = self.stream_for(Some(&address));
+            slider.copy_value(draft, &mut config);
+            self.save_profile(address, config);
+        }
+    }
+
+    pub(super) fn apply_stream(&mut self, config: StreamConfig, address: Option<String>) {
+        self.stream = config;
+        if let Some(address) = address {
+            self.save_profile(address, config);
+        }
+    }
+
+    fn save_profile(&mut self, address: String, config: StreamConfig) {
+        if self.profiles.insert(address, config) != Some(config) {
+            self.store.save_device_profiles(&self.profiles);
+        }
     }
 
     pub(super) fn auto_output(&self) -> bool {
-        self.0
-            .stringForKey(&NSString::from_str(AUTO_OUTPUT_ROUTE))
-            .is_none_or(|value| value.to_string() != "off")
+        self.auto_output
     }
 
-    pub(super) fn set_auto_output(&self, enabled: bool) {
-        let value = NSString::from_str(if enabled { "on" } else { "off" });
-        // SAFETY: NSString is a supported property-list value for user preferences.
-        unsafe {
-            self.0
-                .setObject_forKey(Some(&value), &NSString::from_str(AUTO_OUTPUT_ROUTE))
-        };
+    pub(super) fn toggle_auto_output(&mut self) {
+        self.auto_output = !self.auto_output;
+        self.store.set_auto_output(self.auto_output);
     }
-}
 
-fn decode_profiles(raw: &str) -> HashMap<String, StreamConfig> {
-    serde_json::from_str(raw).unwrap_or_default()
-}
+    pub(super) fn reconnect(&self) -> bool {
+        self.reconnect
+    }
 
-fn encode_profiles(profiles: &HashMap<String, StreamConfig>) -> Option<String> {
-    serde_json::to_string(profiles).ok()
-}
+    pub(super) fn toggle_reconnect(&mut self) {
+        self.reconnect = !self.reconnect;
+        self.store.set_auto_reconnect(self.reconnect);
+    }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::audio::{
-        dsp::CrossfeedMode,
-        encoder::ldac::{BitDepth, Bitrate, BitrateMode, ChannelMode},
-        pcm::SampleRate,
-    };
+    pub(super) fn follow_rate(&self) -> bool {
+        self.follow_rate
+    }
 
-    #[test]
-    fn device_profiles_round_trip_per_normalized_address() {
-        let mut profiles = HashMap::new();
-        let high_res = StreamConfig {
-            sample_rate: SampleRate::Hz96000,
-            bit_depth: BitDepth::Float32,
-            bitrate: BitrateMode::Fixed(Bitrate::from_kbps(990).unwrap_or(Bitrate::DEFAULT)),
-            channel_mode: ChannelMode::DualChannel,
-            crossfeed: CrossfeedMode::Bs2b,
-        };
-        let compact = StreamConfig {
-            sample_rate: SampleRate::Hz44100,
-            bit_depth: BitDepth::S24,
-            bitrate: BitrateMode::AutoMin(Bitrate::SQ),
-            ..StreamConfig::default()
-        };
-        profiles.insert("AA-BB-CC-DD-EE-01".to_owned(), high_res);
-        profiles.insert("AA-BB-CC-DD-EE-02".to_owned(), compact);
+    pub(super) fn toggle_follow_rate(&mut self) {
+        self.follow_rate = !self.follow_rate;
+        self.store.set_follow_source_rate(self.follow_rate);
+    }
 
-        let Some(json) = encode_profiles(&profiles) else {
-            panic!("profiles should serialize to JSON");
-        };
-        assert_eq!(decode_profiles(&json), profiles);
-        assert!(decode_profiles("not json").is_empty());
+    pub(super) fn pause_awdl(&self) -> bool {
+        self.pause_awdl
+    }
+
+    pub(super) fn set_pause_awdl(&mut self, enabled: bool) {
+        self.pause_awdl = enabled;
+        self.store.set_pause_awdl(enabled);
     }
 }

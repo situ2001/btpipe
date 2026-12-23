@@ -24,6 +24,14 @@ pub(crate) struct StreamOptions {
     pub config: StreamConfig,
     pub follow_rate: bool,
     pub auto_output: bool,
+    pub reconnect: bool,
+    pub output: OutputOptions,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct OutputOptions {
+    pub telemetry: bool,
+    pub pause_awdl: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
@@ -32,9 +40,20 @@ pub(crate) enum VolumeState {
     Software,
 }
 
+#[derive(Clone, Copy, Deserialize, Serialize)]
+pub(crate) enum Control {
+    Configure(StreamConfig),
+    PauseAwdl(bool),
+}
+
 #[derive(Deserialize, Serialize)]
 pub(crate) enum Event {
+    AwdlUnavailable,
     Connecting,
+    Reconnecting {
+        reason: String,
+        retry_in: Duration,
+    },
     Negotiating,
     Configured {
         device: String,
@@ -54,6 +73,7 @@ pub(crate) enum Event {
         source_rate_hz: u32,
     },
     WaitingForAudio(Input),
+    Suspended,
     DelayReported {
         delay_tenths_ms: u16,
     },

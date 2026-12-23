@@ -1,128 +1,232 @@
 use super::{Bitrate, Encoder};
 use std::{
-    ffi::{c_int, c_uint, c_void},
     io,
-    ptr::NonNull,
     time::{Duration, Instant},
 };
 
-// Android's A2DP encoder calls the same controller at 20 ms intervals.
-const INTERVAL: Duration = Duration::from_millis(20);
+const PAUSE_GAP: Duration = Duration::from_millis(250);
+const MAX_LAG: Duration = Duration::from_millis(40);
+const SEVERE_LAG: Duration = Duration::from_millis(120);
+const REPEATED_DROP: Duration = Duration::from_millis(500);
+const LOAD_WINDOW: Duration = Duration::from_millis(100);
+const RECOVERY_LOAD: f64 = 0.60;
+const RECOVERY_TIME: Duration = Duration::from_secs(2);
+const STEP_TIME: Duration = Duration::from_secs(1);
+const MAX_BACKOFF: Duration = Duration::from_secs(16);
 
-unsafe extern "C" {
-    fn ldac_ABR_get_handle() -> *mut c_void;
-    fn ldac_ABR_free_handle(handle: *mut c_void);
-    fn ldac_ABR_Init(handle: *mut c_void, interval_ms: c_uint) -> c_int;
-    fn ldac_ABR_Proc(
-        encoder: *mut c_void,
-        handle: *mut c_void,
-        tx_queue_depth: c_uint,
-        enabled: c_uint,
-    ) -> c_int;
+/// Adapts LDAC bitrate between MQ and the selected ceiling using local send
+/// backpressure. The audio duration of each packet (`period`) sets the time
+/// budget for submitting it. Both lag and load use this budget.
+///
+/// # Drop on accumulated lag
+///
+/// Each successful send adds its elapsed time to a leaky bucket and drains
+/// one packet's worth of audio time.
+///
+/// ```text
+///          submit                         period = 5 ms per packet
+///             |                           packet       1   2   3   4   5
+///             v                           submit (ms) 20   1   1   1   1
+///       |           |                     lag    (ms) 15  11   7   3   0
+///       | - - - - - | --> drop at MAX_LAG
+///       |~~~~~~~~~~~|
+///       |    lag    |     lag = max(0, lag + submit - period)
+///       +-----+-----+
+///             v
+///          period
+/// ```
+///
+/// Fast sends drain earlier stalls but cannot bank time against future ones.
+/// Check [`MAX_LAG`] after every packet, even mid-window. Drop one preset,
+/// or two for [`SEVERE_LAG`] or another drop within [`REPEATED_DROP`].
+///
+/// # Raise only with sustained headroom
+///
+/// Over [`LOAD_WINDOW`] of audio, `load = sum(submit) / sum(period)`. This
+/// measures how much of the playback budget submission consumed. A single
+/// stall can trigger a drop even when average load is below 100%.
+/// Lag carries across windows until a drop or gap resets it.
+///
+/// Windows at or below [`RECOVERY_LOAD`] add their audio duration to
+/// `healthy`. Busier windows subtract it.
+/// [`Recovery`] uses this balance to probe one higher preset at a time.
+pub(super) struct Abr {
+    ceiling: Bitrate,
+    last_completed: Option<Instant>,
+    lag: Duration,
+    healthy: Duration,
+    window: Window,
+    recovery: Recovery,
+    // Each entry is the healthy audio required to retry that preset.
+    backoff: [Duration; Bitrate::PRESETS.len()],
 }
 
-pub(super) struct Abr {
-    handle: NonNull<c_void>,
-    target_eqmid: c_int,
-    min_bitrate: Option<Bitrate>,
-    next_sample: Option<Instant>,
-    peak_depth: u8,
+/// An upgrade starts a probe. Only [`STEP_TIME`] of healthy audio validates
+/// the new preset, so a slow overload can still fail a long-running probe.
+///
+/// ```text
+/// Waiting / Dropped / Stable
+///           | enough healthy audio to step up
+///           v
+///        Probing
+///           +-- lag >= MAX_LAG -------> Dropped  (double retry delay)
+///           +-- healthy >= STEP_TIME -> Stable   (clear retry delay)
+/// ```
+///
+/// The first step after a gap or drop needs [`RECOVERY_TIME`]. Later steps
+/// reuse the healthy time that validated the probe. Each step also respects
+/// the target preset's retry delay, capped at [`MAX_BACKOFF`]. A failed
+/// 990 kbps probe therefore leaves recovery from 768 to 882 kbps unaffected.
+enum Recovery {
+    Waiting,
+    Dropped(Instant),
+    Probing,
+    Stable,
+}
+
+#[derive(Default)]
+struct Window {
+    submit: Duration,
+    audio: Duration,
 }
 
 impl Abr {
-    pub const START_BITRATE: Bitrate = Bitrate::SQ;
-
-    pub(super) fn new(min_bitrate: Option<Bitrate>) -> io::Result<(Self, Bitrate)> {
-        let initial = match min_bitrate {
-            Some(floor) if floor.kbps() > Self::START_BITRATE.kbps() => floor,
-            _ => Self::START_BITRATE,
-        };
-        // SAFETY: The allocator takes no arguments and transfers ownership on success.
-        let handle = NonNull::new(unsafe { ldac_ABR_get_handle() })
-            .ok_or_else(|| io::Error::other("could not allocate libldac ABR"))?;
-        let abr = Self {
-            handle,
-            target_eqmid: initial.eqmid,
-            min_bitrate,
-            next_sample: None,
-            peak_depth: 0,
-        };
-        // SAFETY: handle was just allocated, and INTERVAL is a supported tick interval.
-        if unsafe { ldac_ABR_Init(handle.as_ptr(), INTERVAL.as_millis() as c_uint) } != 0 {
-            return Err(io::Error::other("could not initialize libldac ABR"));
+    pub(super) fn new(max_bitrate: Bitrate) -> Self {
+        Self {
+            ceiling: max_bitrate,
+            last_completed: None,
+            lag: Duration::ZERO,
+            healthy: Duration::ZERO,
+            window: Window::default(),
+            recovery: Recovery::Waiting,
+            backoff: [Duration::ZERO; Bitrate::PRESETS.len()],
         }
-        Ok((abr, initial))
     }
 
+    pub(super) fn discontinuity(&mut self) {
+        // A gap invalidates timing samples, but does not prove a failed tier is usable.
+        self.last_completed = None;
+        self.lag = Duration::ZERO;
+        self.healthy = Duration::ZERO;
+        self.window = Window::default();
+        self.recovery = Recovery::Waiting;
+    }
+
+    /// Account for a successfully submitted packet and return any new target.
+    ///
+    /// ```text
+    /// encode PCM --> wait for writable socket --> write --> ... --> playback
+    ///                |<------------ submit ----------->|
+    ///             started                          completed
+    /// ```
+    ///
+    /// The timestamps include local waiting and scheduling delays. The socket
+    /// accepts the packet before the headset plays it, so lag cannot tell us
+    /// how much audio remains buffered at the headset.
     pub(super) fn observe_send(
         &mut self,
         encoder: &mut Encoder,
+        current: Bitrate,
         started: Instant,
         completed: Instant,
         packet_samples: u32,
     ) -> io::Result<Option<Bitrate>> {
-        // Estimate transmit queue pressure from the time spent submitting the packet.
-        let elapsed_samples =
-            (completed - started).as_nanos() * u128::from(encoder.sample_rate().hz());
-        let packet_period = Duration::from_secs(1).as_nanos() * u128::from(packet_samples);
-        let depth = (elapsed_samples + packet_period / 2) / packet_period;
-        // Upstream stores each queue sample in an unsigned char.
-        self.peak_depth = self.peak_depth.max(depth.min(u128::from(u8::MAX)) as u8);
+        if self
+            .last_completed
+            .is_some_and(|last| started - last >= PAUSE_GAP)
+        {
+            self.discontinuity();
+        }
+        self.last_completed = Some(completed);
 
-        let due = *self.next_sample.get_or_insert(started + INTERVAL);
-        if completed < due {
+        let rate = encoder.sample_rate();
+        let period = Duration::from_secs_f64(f64::from(packet_samples) / f64::from(rate.hz()));
+        let submit = completed - started;
+        self.lag = (self.lag + submit).saturating_sub(period);
+        self.window.submit += submit;
+        self.window.audio += period;
+        if self.lag < MAX_LAG && self.window.audio < LOAD_WINDOW {
             return Ok(None);
         }
-        let next = due + INTERVAL;
-        // A blocked send can miss ticks; do not feed ABR invented samples.
-        self.next_sample = Some(if next <= completed {
-            completed + INTERVAL
-        } else {
-            next
-        });
-        let depth = std::mem::take(&mut self.peak_depth);
-        // SAFETY: Both initialized handles are exclusively borrowed for this call.
-        let eqmid = unsafe {
-            ldac_ABR_Proc(
-                encoder.handle.as_ptr(),
-                self.handle.as_ptr(),
-                depth.into(),
-                1,
-            )
-        };
-        if eqmid < 0 {
-            return Err(encoder.error("adjust LDAC bitrate"));
-        }
+
+        let window = std::mem::take(&mut self.window);
+        let load = window.submit.div_duration_f64(window.audio);
+        let lag = self.lag;
+        let target = self.next_bitrate(current, load, window.audio, completed);
         tracing::trace!(
-            estimated_tx_packets = depth,
-            previous_eqmid = self.target_eqmid,
-            target_eqmid = eqmid,
+            load,
+            submit_ratio = submit.div_duration_f64(period),
+            lag_ms = lag.as_secs_f64() * 1000.0,
+            healthy_ms = self.healthy.as_millis(),
+            current_kbps = current.kbps_at(rate),
+            target_kbps = target.unwrap_or(current).kbps_at(rate),
             "LDAC ABR sample"
         );
-        let Some(mut preset) = Bitrate::PRESETS
-            .into_iter()
-            .find(|preset| preset.eqmid == eqmid)
-        else {
-            panic!("ABR returned an unknown EQMID: {eqmid}");
-        };
-        if let Some(floor) = self.min_bitrate
-            && preset.kbps() < floor.kbps()
-        {
-            encoder.set_bitrate(floor)?;
-            preset = floor;
+        if let Some(preset) = target {
+            encoder.set_bitrate(preset)?;
         }
-        if preset.eqmid == self.target_eqmid {
-            return Ok(None);
-        }
-        self.target_eqmid = preset.eqmid;
-        Ok(Some(preset))
+        Ok(target)
     }
-}
 
-impl Drop for Abr {
-    fn drop(&mut self) {
-        // SAFETY: This instance owns the ABR handle and frees it once.
-        unsafe { ldac_ABR_free_handle(self.handle.as_ptr()) }
+    fn next_bitrate(
+        &mut self,
+        current: Bitrate,
+        load: f64,
+        audio: Duration,
+        completed: Instant,
+    ) -> Option<Bitrate> {
+        let Some(index) = Bitrate::presets().position(|preset| preset == current) else {
+            unreachable!("ABR always selects a configured LDAC preset");
+        };
+        if self.lag >= MAX_LAG {
+            return self.lower_bitrate(index, completed);
+        }
+
+        if load > RECOVERY_LOAD {
+            self.healthy = self.healthy.saturating_sub(audio);
+            return None;
+        }
+        self.healthy += audio;
+
+        // Healthy playback also validates a tier after a gap interrupted its probe.
+        if self.healthy >= STEP_TIME {
+            self.backoff[index] = Duration::ZERO;
+            if matches!(self.recovery, Recovery::Probing) {
+                self.recovery = Recovery::Stable;
+            }
+        }
+        if current == self.ceiling {
+            return None;
+        }
+        let wait = match self.recovery {
+            Recovery::Probing | Recovery::Stable => STEP_TIME,
+            Recovery::Waiting | Recovery::Dropped(_) => RECOVERY_TIME,
+        };
+        let higher = index - 1;
+        if self.healthy < wait.max(self.backoff[higher]) {
+            return None;
+        }
+        self.healthy = Duration::ZERO;
+        self.recovery = Recovery::Probing;
+        Some(Bitrate::PRESETS[higher])
+    }
+
+    fn lower_bitrate(&mut self, index: usize, completed: Instant) -> Option<Bitrate> {
+        let repeated =
+            matches!(self.recovery, Recovery::Dropped(last) if completed - last <= REPEATED_DROP);
+        let steps = if self.lag >= SEVERE_LAG || repeated {
+            2
+        } else {
+            1
+        };
+        if matches!(self.recovery, Recovery::Probing) {
+            self.backoff[index] = (self.backoff[index].max(RECOVERY_TIME) * 2).min(MAX_BACKOFF);
+        }
+        self.recovery = Recovery::Dropped(completed);
+        self.lag = Duration::ZERO;
+        self.healthy = Duration::ZERO;
+        let lower = (index + steps).min(Bitrate::PRESETS.len() - 1);
+        (lower != index).then_some(Bitrate::PRESETS[lower])
     }
 }
 
@@ -132,132 +236,262 @@ impl Drop for Abr {
     reason = "the ABR fixtures must produce valid encoder state and packets"
 )]
 mod tests {
-    use super::super::{FRAMES_PER_BLOCK, MEDIA_HEADER_BYTES, SAMPLE_RATE, SAMPLES_PER_BLOCK};
+    use super::super::{BitDepth, BitrateMode, ChannelMode, StreamEncoder};
     use super::*;
+    use crate::audio::pcm::{SAMPLES_PER_BLOCK, SampleRate};
 
-    #[test]
-    fn aosp_abr_changes_payload_rate_without_resetting_rtp() {
-        let mut encoder = Encoder::new(895, Abr::START_BITRATE).unwrap();
-        let (mut abr, _) = Abr::new(None).unwrap();
-        let mut pcm = [0.0; SAMPLES_PER_BLOCK];
-        let mut clock = Instant::now();
-        let (mut sequence, mut timestamp) = (0u16, 0u32);
-        let mut encode_phase = |blocks, send_time: Duration| {
-            let mut changes = Vec::new();
-            let mut last_packet_kbps = 0;
-            for _ in 0..blocks {
-                let Some(packet) = encoder.packet(&mut pcm).unwrap() else {
-                    continue;
-                };
-                assert_eq!(&packet.bytes[2..4], &sequence.to_be_bytes());
-                assert_eq!(&packet.bytes[4..8], &timestamp.to_be_bytes());
-                assert_eq!(
-                    packet.samples,
-                    u32::from(packet.bytes[12]) * FRAMES_PER_BLOCK as u32
-                );
-                sequence = sequence.wrapping_add(1);
-                let samples = packet.samples;
-                timestamp += samples;
-                let payload_bytes = (packet.bytes.len() - MEDIA_HEADER_BYTES) as u32;
-                last_packet_kbps = payload_bytes * 8 * SAMPLE_RATE / samples / 1000;
-                if let Some(bitrate) = abr
-                    .observe_send(&mut encoder, clock, clock + send_time, samples)
-                    .unwrap()
-                {
-                    changes.push(bitrate.kbps());
+    const READY: Duration = Duration::from_micros(400);
+
+    struct Link {
+        rate: SampleRate,
+        stream: StreamEncoder,
+        clock: Instant,
+        sequence: u16,
+        timestamp: u32,
+        payload_kbps: u32,
+    }
+
+    impl Link {
+        fn new(mode: BitrateMode) -> Self {
+            Self::with_format(mode, SampleRate::Hz96000, ChannelMode::Stereo)
+        }
+
+        fn with_format(mode: BitrateMode, rate: SampleRate, channels: ChannelMode) -> Self {
+            let stream = StreamEncoder::new(679, rate, channels, BitDepth::Float32, mode).unwrap();
+            Self {
+                rate,
+                stream,
+                clock: Instant::now(),
+                sequence: 0,
+                timestamp: 0,
+                payload_kbps: 0,
+            }
+        }
+
+        fn send(&mut self, cost: impl FnOnce(Duration) -> Duration) -> Option<u32> {
+            let target = self.stream.target_kbps();
+            let mut pcm = [0.0; SAMPLES_PER_BLOCK];
+            let packet = loop {
+                if let Some(packet) = self.stream.packet(&mut pcm).unwrap() {
+                    break packet;
                 }
-                let packet_period = Duration::from_nanos(
-                    u64::from(samples) * 1_000_000_000 / u64::from(SAMPLE_RATE),
+            };
+            assert_eq!(&packet.bytes[2..4], &self.sequence.to_be_bytes());
+            assert_eq!(&packet.bytes[4..8], &self.timestamp.to_be_bytes());
+            assert!(packet.bytes.len() <= 679);
+            let samples = packet.samples;
+            assert_eq!(
+                samples,
+                u32::from(packet.bytes[12]) * super::super::frame_samples(self.rate)
+            );
+            self.sequence += 1;
+            self.timestamp += samples;
+            self.payload_kbps = packet.payload_len() as u32 * 8 * self.rate.hz() / samples / 1000;
+
+            assert_eq!(self.payload_kbps, target);
+            let period = Duration::from_secs_f64(f64::from(samples) / f64::from(self.rate.hz()));
+            let submit = cost(period);
+            let started = self.clock;
+            self.clock += period.max(submit);
+            self.stream
+                .observe_send(started, started + submit, samples)
+                .unwrap()
+        }
+
+        fn play(&mut self, millis: u64, mut cost: impl FnMut(Duration) -> Duration) -> Vec<u32> {
+            let end = self.clock + Duration::from_millis(millis);
+            let mut changes = Vec::new();
+            while self.clock < end {
+                if let Some(kbps) = self.send(&mut cost) {
+                    changes.push(kbps);
+                }
+            }
+            changes
+        }
+    }
+
+    fn occasional_jitter() -> impl FnMut(Duration) -> Duration {
+        let mut packets = 0u32;
+        move |period| {
+            packets += 1;
+            if packets.is_multiple_of(41) {
+                period * 3
+            } else if packets.is_multiple_of(17) {
+                Duration::from_micros(2700)
+            } else {
+                READY
+            }
+        }
+    }
+
+    #[test]
+    fn healthy_link_and_isolated_bursts_stay_at_hq() {
+        let mut link = Link::new(BitrateMode::Auto);
+        assert_eq!(link.send(|_| READY), None);
+        assert_eq!(link.payload_kbps, 990);
+        assert!(link.play(3000, |_| READY).is_empty());
+        assert!(link.play(3000, occasional_jitter()).is_empty());
+        assert_eq!(link.payload_kbps, 990);
+    }
+
+    #[test]
+    fn sustained_overload_skips_steps_and_recovery_visits_every_preset_without_resetting_rtp() {
+        for rate in SampleRate::OPTIONS {
+            let descending = match rate {
+                SampleRate::Hz44100 | SampleRate::Hz88200 => {
+                    [909, 810, 705, 606, 529, 452, 363, 303]
+                }
+                SampleRate::Hz48000 | SampleRate::Hz96000 => {
+                    [990, 882, 768, 660, 576, 492, 396, 330]
+                }
+            };
+            let mut ascending = descending;
+            ascending.reverse();
+            for channels in ChannelMode::OPTIONS {
+                let mut link = Link::with_format(BitrateMode::Auto, rate, channels);
+                let overloaded = |period: Duration| period * 7 / 4;
+                assert_eq!(link.play(150, overloaded), [descending[1]]);
+                assert_eq!(
+                    link.play(1000, overloaded),
+                    [descending[3], descending[5], descending[7]]
                 );
-                clock += packet_period.max(send_time);
-            }
-            (changes, last_packet_kbps)
-        };
+                assert_eq!(link.payload_kbps, ascending[0]);
 
-        let ready = Duration::from_micros(400);
-        assert_eq!(encode_phase(375, ready), (vec![], 660));
+                let mut recovering = occasional_jitter();
+                assert!(link.play(1800, &mut recovering).is_empty());
+                assert_eq!(link.play(600, &mut recovering), [ascending[1]]);
+                assert!(link.play(500, &mut recovering).is_empty());
+                assert_eq!(link.play(9000, recovering), ascending[2..]);
+                assert_eq!(link.payload_kbps, descending[0]);
+            }
+        }
+    }
+
+    #[test]
+    fn a_long_submit_drops_two_steps_and_marginal_capacity_holds_it() {
+        let mut link = Link::new(BitrateMode::Auto);
+        assert_eq!(link.send(|_| Duration::from_millis(300)), Some(768));
+        let mut slow = false;
+        let changes = link.play(5000, |period| {
+            slow = !slow;
+            if slow {
+                period * 11 / 10
+            } else {
+                period * 9 / 10
+            }
+        });
+        assert!(changes.is_empty());
+        assert_eq!(link.payload_kbps, 768);
+        assert_eq!(link.play(2500, occasional_jitter()), [882]);
+        assert_eq!(link.play(1500, occasional_jitter()), [990]);
+    }
+
+    #[test]
+    fn failed_probes_back_off_until_the_higher_tier_holds() {
+        let mut link = Link::new(BitrateMode::Auto);
+        for wait_ms in [2000, 4000, 8000, 16000, 16000] {
+            assert_eq!(
+                link.send(|period| period + Duration::from_millis(40)),
+                Some(882)
+            );
+            assert!(link.play(wait_ms - 100, |_| READY).is_empty());
+            assert_eq!(link.play(250, |_| READY), [990]);
+        }
+        assert!(link.play(1200, |_| READY).is_empty());
         assert_eq!(
-            encode_phase(240, Duration::from_millis(70)),
-            (vec![396, 330], 330)
+            link.send(|period| period + Duration::from_millis(40)),
+            Some(882)
         );
-        assert_eq!(encode_phase(22_500, ready), (vec![396, 492, 660, 990], 990));
+        assert_eq!(link.play(2200, |_| READY), [990]);
     }
 
     #[test]
-    fn sustained_sub_double_period_congestion_steps_down_bitrate() {
-        let mut encoder = Encoder::new(895, Abr::START_BITRATE).unwrap();
-        let (mut abr, _) = Abr::new(None).unwrap();
-        let mut pcm = [0.0; SAMPLES_PER_BLOCK];
-        let mut clock = Instant::now();
-        let mut stepped_down = false;
-        for _ in 0..400 {
-            let Some(packet) = encoder.packet(&mut pcm).unwrap() else {
-                continue;
-            };
-            let samples = packet.samples;
-            let period_ns = u64::from(samples) * 1_000_000_000 / u64::from(SAMPLE_RATE);
-            // 1.75x packet period falls behind real time and rounds to depth 2.
-            let send_time = Duration::from_nanos(period_ns * 7 / 4);
-            if let Some(bitrate) = abr
-                .observe_send(&mut encoder, clock, clock + send_time, samples)
-                .unwrap()
-                && bitrate.kbps() < Abr::START_BITRATE.kbps()
-            {
-                stepped_down = true;
-                break;
-            }
-            clock += send_time;
-        }
-        assert!(stepped_down);
+    fn slow_overload_still_counts_as_a_failed_probe() {
+        let mut link = Link::new(BitrateMode::Auto);
+        assert_eq!(
+            link.send(|period| period + Duration::from_millis(40)),
+            Some(882)
+        );
+        assert_eq!(link.play(2200, |_| READY), [990]);
+
+        // At 103% load, lag crosses 40 ms only after more than a second.
+        assert_eq!(link.play(1500, |period| period * 103 / 100), [882]);
+        assert!(link.play(3800, |_| READY).is_empty());
+        assert_eq!(link.play(400, |_| READY), [990]);
     }
 
     #[test]
-    fn abr_floor_prevents_dropping_below_configured_minimum_and_still_ramps_up() {
-        let floor = Bitrate::SQ;
-        let mut encoder = Encoder::new(895, floor).unwrap();
-        let (mut abr, _) = Abr::new(Some(floor)).unwrap();
-        let mut pcm = [0.0; SAMPLES_PER_BLOCK];
-        let mut clock = Instant::now();
+    fn healthy_playback_after_a_pause_clears_ceiling_backoff() {
+        let mut link = Link::new(BitrateMode::Auto);
+        let stall = |period: Duration| period + Duration::from_millis(40);
+        assert_eq!(link.send(stall), Some(882));
+        assert_eq!(link.play(2200, |_| READY), [990]);
+        assert_eq!(link.send(stall), Some(882));
+        assert_eq!(link.play(4200, |_| READY), [990]);
 
-        // Heavy congestion should never push bitrate below the 660 kbps floor.
-        for _ in 0..240 {
-            let Some(packet) = encoder.packet(&mut pcm).unwrap() else {
-                continue;
-            };
-            let samples = packet.samples;
-            let payload_bytes = (packet.bytes.len() - MEDIA_HEADER_BYTES) as u32;
-            let send_time = Duration::from_millis(70);
-            if let Some(bitrate) = abr
-                .observe_send(&mut encoder, clock, clock + send_time, samples)
-                .unwrap()
-            {
-                assert!(bitrate.kbps() >= floor.kbps());
-            }
-            let kbps = payload_bytes * 8 * SAMPLE_RATE / samples / 1000;
-            assert!(kbps >= floor.kbps());
-            clock += send_time;
-        }
+        link.stream.discontinuity();
+        assert!(link.play(1200, |_| READY).is_empty());
+        assert_eq!(link.send(stall), Some(882));
+        assert_eq!(link.play(2200, |_| READY), [990]);
+    }
 
-        // Once healthy, ABR should still climb to 990 kbps.
-        let mut reached_hq = false;
-        let ready = Duration::from_micros(400);
-        for _ in 0..22_500 {
-            let Some(packet) = encoder.packet(&mut pcm).unwrap() else {
-                continue;
-            };
-            let samples = packet.samples;
-            if let Some(bitrate) = abr
-                .observe_send(&mut encoder, clock, clock + ready, samples)
-                .unwrap()
-                && bitrate.kbps() == 990
-            {
-                reached_hq = true;
-                break;
-            }
-            let period =
-                Duration::from_nanos(u64::from(samples) * 1_000_000_000 / u64::from(SAMPLE_RATE));
-            clock += period;
+    #[test]
+    fn severe_probe_failure_only_delays_retrying_that_tier() {
+        let mut link = Link::new(BitrateMode::Auto);
+        assert_eq!(
+            link.send(|period| period + Duration::from_millis(40)),
+            Some(882)
+        );
+        assert_eq!(link.play(2200, |_| READY), [990]);
+        assert_eq!(
+            link.send(|period| period + Duration::from_millis(120)),
+            Some(768)
+        );
+        assert_eq!(link.play(2200, |_| READY), [882]);
+        assert!(link.play(3500, |_| READY).is_empty());
+        assert_eq!(link.play(600, |_| READY), [990]);
+    }
+
+    #[test]
+    fn pauses_and_explicit_gaps_discard_lag_and_recovery_progress() {
+        for gap in [
+            |link: &mut Link| link.clock += Duration::from_secs(5),
+            |link: &mut Link| link.stream.discontinuity(),
+        ] {
+            let mut link = Link::new(BitrateMode::Auto);
+            let burst = |period| period + Duration::from_millis(25);
+            assert_eq!(link.send(burst), None);
+            gap(&mut link);
+            assert_eq!(link.send(burst), None);
+            assert_eq!(link.send(burst), Some(882));
+
+            assert!(link.play(1500, |_| READY).is_empty());
+            gap(&mut link);
+            assert!(link.play(1000, |_| READY).is_empty());
+            assert_eq!(link.play(1500, |_| READY), [990]);
         }
-        assert!(reached_hq);
+    }
+
+    #[test]
+    fn auto_max_caps_start_and_recovery_while_preserving_mq_floor() {
+        let mut sq = Link::new(BitrateMode::AutoSq);
+        assert_eq!(sq.stream.target_kbps(), 660);
+        assert_eq!(sq.send(|_| READY), None);
+        assert_eq!(sq.payload_kbps, 660);
+        assert!(sq.play(3000, |_| READY).is_empty());
+        assert_eq!(sq.payload_kbps, 660);
+
+        let overloaded = |period: Duration| period * 7 / 4;
+        assert_eq!(sq.play(600, overloaded), [576, 396, 330]);
+        assert_eq!(sq.payload_kbps, 330);
+        assert_eq!(sq.play(5500, |_| READY), [396, 492, 576, 660]);
+        assert!(sq.play(3000, |_| READY).is_empty());
+        assert_eq!(sq.payload_kbps, 660);
+
+        let mut mq = Link::new(BitrateMode::Fixed(Bitrate::MQ));
+        assert_eq!(mq.stream.target_kbps(), 330);
+        assert!(mq.play(1000, overloaded).is_empty());
+        assert!(mq.play(3000, |_| READY).is_empty());
+        assert_eq!(mq.payload_kbps, 330);
     }
 }

@@ -49,38 +49,35 @@ fn build_ldac() -> Result<(), Box<dyn Error>> {
     const LIBLDAC: &str = "vendor/libldac";
     const FIXED_PRESETS_PATCH: &str = "vendor/libldac-fixed-presets.patch";
 
-    println!("cargo:rerun-if-changed={LIBLDAC}");
+    println!("cargo:rerun-if-changed={LIBLDAC}/inc");
+    println!("cargo:rerun-if-changed={LIBLDAC}/src");
     println!("cargo:rerun-if-changed={FIXED_PRESETS_PATCH}");
 
     let upstream = Path::new(LIBLDAC);
     let source = upstream.join("src");
     let out = PathBuf::from(env::var_os("OUT_DIR").ok_or("Cargo did not set OUT_DIR")?);
-    let unit = out.join("ldacBT.c");
-    let api = out.join("ldacBT_api.c");
     assert!(
         source.join("ldacBT.c").is_file(),
         "initialize libldac with `git submodule update --init -- vendor/libldac`"
     );
-    // ldacBT.c includes ldacBT_api.c from its own directory before searching the
-    // upstream include path. Keep the submodule checkout clean.
-    fs::copy(source.join("ldacBT.c"), &unit)
-        .map_err(|error| format!("copy libldac encoder translation unit: {error}"))?;
-    fs::copy(source.join("ldacBT_api.c"), &api)
-        .map_err(|error| format!("copy libldac encoder API source: {error}"))?;
+    // Local includes resolve to the patched copies before the upstream headers.
+    for file in ["ldacBT.c", "ldacBT_api.c", "ldacBT_internal.c"] {
+        fs::copy(source.join(file), out.join(file))
+            .map_err(|error| format!("copy libldac {file}: {error}"))?;
+    }
     let status = Command::new("patch")
-        .args(["-s", "-f", "-F", "0", "-i", FIXED_PRESETS_PATCH])
-        .arg(&api)
+        .current_dir(&out)
+        .args(["-s", "-f", "-F", "0", "-p2", "-i"])
+        .arg(fs::canonicalize(FIXED_PRESETS_PATCH)?)
         .status()
         .map_err(|error| format!("run patch for libldac fixed presets: {error}"))?;
     assert!(status.success(), "apply libldac fixed presets patch");
 
     cc::Build::new()
         .include(upstream.join("inc"))
-        .include(upstream.join("abr/inc"))
         .include(&source)
         .file(source.join("ldaclib.c"))
-        .file(unit)
-        .file(upstream.join("abr/src/ldacBT_abr.c"))
+        .file(out.join("ldacBT.c"))
         .warnings(false)
         .opt_level(2)
         .compile("ldac_encoder");

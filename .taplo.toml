@@ -1,0 +1,6 @@
+[[rule]]
+include = ["Cargo.toml", "driver/manifest.toml"]
+
+[rule.schema]
+# Taplo 0.10 needs a Cargo schema with inline lint definitions.
+url = "https://raw.githubusercontent.com/SchemaStore/schemastore/cf458e6e33141d3a0506f24279de79eeeeb5130a/src/schemas/json/cargo.json"

@@ -66,6 +66,14 @@ impl HalCapture {
         self.input.next_fetch()
     }
 
+    pub(in crate::audio) fn discard_buffered(&mut self) -> Result<(), OSStatus> {
+        self.input.discard_buffered();
+        if let Some(resampler) = &mut self.resampler {
+            resampler.converter.reset()?;
+        }
+        Ok(())
+    }
+
     pub(in crate::audio) fn read(
         &mut self,
         buffer: &mut BlockBuffer,
@@ -78,7 +86,7 @@ impl HalCapture {
         if !discontinuity {
             return Ok((frames, fetched));
         }
-        buffer.clear();
+        buffer.mark_discontinuity();
         let (frames, next_fetched, _) = self.read_frames(buffer.remaining())?;
         Ok((frames, combine_fetched(fetched, next_fetched)))
     }

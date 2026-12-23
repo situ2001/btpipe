@@ -1,8 +1,10 @@
+use super::poll_millis;
+use crate::stream_wake;
 use libc::{c_int, pollfd, socklen_t};
 use std::{
     io,
     os::fd::{AsRawFd, BorrowedFd},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 pub(super) fn suppress_sigpipe(fd: BorrowedFd<'_>) -> io::Result<()> {
@@ -66,13 +68,27 @@ pub(in crate::bluetooth) const WAKE: u8 = 1;
 pub(in crate::bluetooth) const SIGNAL: u8 = 2;
 pub(in crate::bluetooth) const MEDIA: u8 = 4;
 
+#[derive(Clone, Copy)]
+pub(in crate::bluetooth) enum MediaInterest<'a> {
+    Skip,
+    Idle(BorrowedFd<'a>),
+    Writable(BorrowedFd<'a>),
+}
+
 pub(in crate::bluetooth) fn poll_live(
     wake: BorrowedFd<'_>,
     signal: BorrowedFd<'_>,
     writing: bool,
-    media: Option<BorrowedFd<'_>>,
+    media: MediaInterest<'_>,
     timeout: c_int,
 ) -> io::Result<u8> {
+    let (media_fd, media_events) = match media {
+        MediaInterest::Skip => (-1, 0),
+        // Tap can sleep indefinitely between blocks. Watch for a disconnect
+        // without waking every time the send queue is empty.
+        MediaInterest::Idle(fd) => (fd.as_raw_fd(), libc::POLLHUP),
+        MediaInterest::Writable(fd) => (fd.as_raw_fd(), libc::POLLOUT),
+    };
     let mut descriptors = [
         pollfd {
             fd: wake.as_raw_fd(),
@@ -85,8 +101,8 @@ pub(in crate::bluetooth) fn poll_live(
             revents: 0,
         },
         pollfd {
-            fd: media.map_or(-1, |fd| fd.as_raw_fd()),
-            events: libc::POLLOUT,
+            fd: media_fd,
+            events: media_events,
             revents: 0,
         },
     ];
@@ -110,16 +126,56 @@ pub(in crate::bluetooth) fn poll_live(
     Ok(ready)
 }
 
-pub(super) fn wait_writable(fd: BorrowedFd<'_>, timeout: Duration) -> io::Result<()> {
+pub(super) fn is_writable(fd: BorrowedFd<'_>) -> io::Result<bool> {
     let mut descriptor = pollfd {
         fd: fd.as_raw_fd(),
         events: libc::POLLOUT,
         revents: 0,
     };
-    let count = poll(
-        std::slice::from_mut(&mut descriptor),
-        timeout.as_millis() as c_int,
-    )?;
+    loop {
+        match poll(std::slice::from_mut(&mut descriptor), 0) {
+            Ok(0) => return Ok(false),
+            Ok(_) => {
+                if descriptor.revents & libc::POLLNVAL != 0 {
+                    return Err(io::Error::from_raw_os_error(libc::EBADF));
+                }
+                if descriptor.revents & (libc::POLLERR | libc::POLLHUP) != 0 {
+                    return Err(io::Error::from_raw_os_error(libc::EPIPE));
+                }
+                return Ok(descriptor.revents & libc::POLLOUT != 0);
+            }
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+pub(super) fn wait_writable(
+    fd: BorrowedFd<'_>,
+    timeout: Duration,
+    check_stop: impl Fn() -> io::Result<()>,
+) -> io::Result<()> {
+    let mut descriptor = pollfd {
+        fd: fd.as_raw_fd(),
+        events: libc::POLLOUT,
+        revents: 0,
+    };
+    let deadline = Instant::now() + timeout;
+    let count = loop {
+        check_stop()?;
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        let millis = poll_millis(remaining.min(stream_wake::STOP_CHECK_INTERVAL));
+        match poll(std::slice::from_mut(&mut descriptor), millis) {
+            Ok(0) if Instant::now() < deadline => continue,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {
+                if Instant::now() >= deadline {
+                    break 0;
+                }
+            }
+            result => break result?,
+        }
+    };
+    check_stop()?;
     let code = if count == 0 {
         libc::ETIMEDOUT
     } else if descriptor.revents & libc::POLLNVAL != 0 {
@@ -132,6 +188,26 @@ pub(super) fn wait_writable(fd: BorrowedFd<'_>, timeout: Duration) -> io::Result
         libc::EIO
     };
     Err(io::Error::from_raw_os_error(code))
+}
+
+pub(super) fn read_timeout(
+    fd: BorrowedFd<'_>,
+    bytes: &mut [u8],
+    timeout: Duration,
+) -> io::Result<usize> {
+    // Darwin can reject SO_RCVTIMEO after hangup. Let recv drain a final
+    // packet and report EOF even when poll also signals POLLHUP.
+    if !timeout.is_zero() {
+        let mut descriptor = pollfd {
+            fd: fd.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        if poll(std::slice::from_mut(&mut descriptor), poll_millis(timeout))? == 0 {
+            return Err(io::ErrorKind::TimedOut.into());
+        }
+    }
+    read_ready(fd, bytes)
 }
 
 pub(in crate::bluetooth) fn read_ready(fd: BorrowedFd<'_>, bytes: &mut [u8]) -> io::Result<usize> {

@@ -184,7 +184,7 @@ impl Leases {
 }
 
 fn update_leases(change: Option<(pid_t, bool)>) {
-    let changed = {
+    let (changed, latency_changed) = {
         let mut leases = lock_driver_state(&LEASES);
         let now = host_ticks();
         leases.expire(now);
@@ -199,14 +199,21 @@ fn update_leases(change: Option<(pid_t, bool)>) {
             None => {}
         }
         let published = leases.publish(now);
-        if !published {
-            LATENCY_TENTHS_MS.store(DEFAULT_LATENCY_TENTHS_MS as u32, Relaxed);
-        }
-        PUBLISHED.swap(published, Relaxed) != published
+        let default_latency = DEFAULT_LATENCY_TENTHS_MS as u32;
+        let latency_changed =
+            !published && LATENCY_TENTHS_MS.swap(default_latency, Relaxed) != default_latency;
+        (
+            PUBLISHED.swap(published, Relaxed) != published,
+            latency_changed,
+        )
     };
+    if latency_changed {
+        properties::notify_latency();
+    }
     if changed {
         notify(
             kAudioObjectPlugInObject,
+            kAudioObjectPropertyScopeGlobal,
             &[
                 kAudioPlugInPropertyDeviceList,
                 kAudioObjectPropertyOwnedObjects,
@@ -246,12 +253,12 @@ fn start_lease_timer() -> Result<(), OSStatus> {
     Ok(())
 }
 
-fn notify<const N: usize>(object: AudioObjectID, selectors: &[u32; N]) {
+fn notify<const N: usize>(object: AudioObjectID, scope: u32, selectors: &[u32; N]) {
     let host = HOST.load(Relaxed);
     if !host.is_null() {
         let addresses = selectors.map(|selector| AudioObjectPropertyAddress {
             mSelector: selector,
-            mScope: kAudioObjectPropertyScopeGlobal,
+            mScope: scope,
             mElement: kAudioObjectPropertyElementMain,
         });
         // SAFETY: Core Audio keeps the host interface live. This callback reads
@@ -377,11 +384,7 @@ unsafe extern "C" fn release(receiver: *mut c_void) -> u32 {
     if receiver != driver_ref().cast() {
         return 0;
     }
-    let Ok(previous) =
-        REF_COUNT.fetch_update(Relaxed, Relaxed, |count| Some(count.saturating_sub(1)))
-    else {
-        unreachable!("the reference count update always returns a value");
-    };
+    let previous = REF_COUNT.update(Relaxed, Relaxed, |count| count.saturating_sub(1));
     previous.saturating_sub(1)
 }
 
