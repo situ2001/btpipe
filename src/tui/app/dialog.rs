@@ -1,7 +1,10 @@
-use super::App;
+use super::{App, Focus};
 use crate::{
     audio::capture::Input,
-    tui::hal::{self, HalAction, HalStatus},
+    tui::{
+        hal::{self, HalAction, HalStatus},
+        settings::Slider,
+    },
     workarounds::awdl,
 };
 use std::{
@@ -12,6 +15,7 @@ use std::{
 
 #[derive(Clone, Copy)]
 pub(in crate::tui) enum Setup {
+    Stuttering,
     Hal {
         status: HalStatus,
         resume_stream: bool,
@@ -24,6 +28,8 @@ pub(in crate::tui) enum Setup {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in crate::tui) enum Choice {
+    AdjustBitrate,
+    TogglePauseAwdl,
     Hal(HalAction),
     Awdl(awdl::Action),
     ContinueStream,
@@ -105,12 +111,37 @@ impl Dialog {
     }
 }
 
+pub(super) fn dismiss_stutter_help(dialog: &mut Option<Dialog>) {
+    dialog.take_if(|dialog| matches!(dialog.setup, Setup::Stuttering));
+}
+
 impl App {
+    pub(super) fn open_stutter_help(&mut self) {
+        let mut choices = Vec::new();
+        if self.can_edit_settings() {
+            choices.push(Choice::AdjustBitrate);
+        }
+        choices.push(Choice::TogglePauseAwdl);
+        self.dialog = Some(Dialog::new(Setup::Stuttering, choices));
+    }
+
     pub(super) fn confirm_choice(&mut self) {
         let Some(dialog) = &mut self.dialog else {
             return;
         };
         match dialog.selected_choice() {
+            Choice::AdjustBitrate => {
+                self.dialog = None;
+                self.focus = Focus::Devices;
+                if self.settings_editor.is_none() {
+                    self.open_settings();
+                }
+                self.settings_editor_mut().focus = Slider::Bitrate;
+            }
+            Choice::TogglePauseAwdl => {
+                self.dialog = None;
+                self.toggle_pause_awdl();
+            }
             Choice::ContinueStream => {
                 self.dialog = None;
                 self.launch_stream();

@@ -1,5 +1,5 @@
 use super::{
-    Event, StreamConfig, StreamOptions, VolumeState,
+    Control, Event, StreamOptions, VolumeState,
     lifecycle::Lifecycle,
     link::PlaybackLink,
     pipeline::{Output, StreamInputs},
@@ -24,7 +24,7 @@ pub(crate) fn stream_system_audio(
     takeover: bool,
     input: Input,
     options: StreamOptions,
-    controls: &Receiver<StreamConfig>,
+    controls: &Receiver<Control>,
     report: &mut dyn FnMut(Event),
 ) -> io::Result<()> {
     input.preflight()?;
@@ -101,7 +101,7 @@ fn stream(
     takeover: bool,
     input: Input,
     state: &mut StreamState,
-    controls: &Receiver<StreamConfig>,
+    controls: &Receiver<Control>,
     wake: &StreamWake,
     report: &mut dyn FnMut(Event),
 ) -> io::Result<()> {
@@ -196,6 +196,7 @@ fn stream(
                 // Keep accepted live edits even if the next send or CLOSE fails.
                 state.sent = output.sent_duration();
                 state.options.config = output.config();
+                state.options.output.pause_awdl = output.pause_awdl();
                 if let Some(next) = result? {
                     state.lifecycle.reconfigure();
                     state.options.config = next;
@@ -218,6 +219,7 @@ mod tests {
         encoder::ldac::{BitDepth, Bitrate, BitrateMode, ChannelMode},
         pcm::SampleRate,
     };
+    use crate::playback::StreamConfig;
     use std::io::ErrorKind;
 
     fn options() -> StreamOptions {

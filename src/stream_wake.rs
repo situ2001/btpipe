@@ -48,7 +48,7 @@ impl StreamWake {
 pub(crate) fn watch_stop() -> io::Result<StreamWake> {
     let wake = open_pipe()?;
     let mut action = libc::sigaction {
-        sa_sigaction: request_stop as *const () as libc::sighandler_t,
+        sa_sigaction: handle_stop_signal as *const () as libc::sighandler_t,
         sa_mask: 0,
         sa_flags: 0,
     };
@@ -85,7 +85,11 @@ fn open_pipe() -> io::Result<StreamWake> {
     Ok(StreamWake(read_end.into_raw_fd()))
 }
 
-extern "C" fn request_stop(_: libc::c_int) {
+extern "C" fn handle_stop_signal(_: libc::c_int) {
+    request_stop();
+}
+
+pub(crate) fn request_stop() {
     STOPPING.store(true, Relaxed);
     notify();
 }

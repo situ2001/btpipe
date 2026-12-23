@@ -173,7 +173,7 @@ impl App {
                     }
                 }
                 Some(_) => Context::Busy,
-                None if self.devices.entries.is_empty() => Context::Busy,
+                None if self.devices.entries.is_empty() => Context::NoDevices,
                 None if self.devices.selected().is_none() => Context::DevicesUnavailable,
                 None if self.settings.takeover => Context::Takeover,
                 None => Context::Devices,
@@ -324,6 +324,7 @@ impl App {
             }
             Action::StartStream => self.start(Operation::Stream),
             Action::StopStream => self.stop_stream(),
+            Action::StutterHelp => self.open_stutter_help(),
             Action::OpenMenu => {
                 if self.active.is_none() {
                     self.refresh_helper_statuses();

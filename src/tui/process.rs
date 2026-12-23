@@ -3,7 +3,7 @@ mod lifecycle;
 use super::protocol::Event;
 use crate::{
     audio::{capture::Input, encoder::ldac::BitrateMode, hal::OutputRoute},
-    playback::{self, StreamConfig},
+    playback::{self, Control, StreamConfig},
 };
 use clap::ValueEnum;
 use lifecycle::Lifecycle;
@@ -102,11 +102,8 @@ impl Worker {
             .env(crate::bluetooth::WORKER_GROUP, "1")
             .arg("--")
             .arg(address)
-            .stdin(if operation == Operation::Stream {
-                Stdio::piped()
-            } else {
-                Stdio::null()
-            })
+            // The TUI owns the write end for the lifetime of every worker.
+            .stdin(Stdio::piped())
             .stderr(Stdio::null())
             .stdout(Stdio::piped())
             .spawn()?;
@@ -136,11 +133,11 @@ impl Worker {
         Ok(worker)
     }
 
-    pub(super) fn configure(&mut self, config: StreamConfig) -> io::Result<()> {
+    pub(super) fn send(&mut self, control: Control) -> io::Result<()> {
         let Some(input) = self.child.stdin.as_mut() else {
             unreachable!("only stream workers receive settings");
         };
-        serde_json::to_writer(&mut *input, &config)?;
+        serde_json::to_writer(&mut *input, &control)?;
         input.write_all(b"\n")
     }
 

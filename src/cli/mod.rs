@@ -155,6 +155,7 @@ fn dispatch(cli: Cli) -> io::Result<()> {
 }
 
 fn execute(command: Command, tui_worker: bool, report: &mut dyn FnMut(Event)) -> io::Result<()> {
+    let controls = protocol::controls(tui_worker)?;
     match command {
         Command::AwdlDaemon => awdl::run_daemon()?,
         Command::ClassicChannel {
@@ -234,7 +235,7 @@ fn execute(command: Command, tui_worker: bool, report: &mut dyn FnMut(Event)) ->
                         pause_awdl,
                     },
                 },
-                &protocol::controls(tui_worker)?,
+                &controls,
                 &mut |event| report(Event::Playback(event)),
             )?;
         }
@@ -347,6 +348,9 @@ fn print_event(event: Event, waiting: &mut bool) {
                 "Reconnecting in {}s ({reason}). Press Ctrl-C to stop.",
                 retry_in.as_secs()
             );
+        }
+        Event::Playback(Playback::AwdlUnavailable) => {
+            eprintln!("AWDL helper unavailable. Continuing without Pause AWDL.");
         }
         Event::Playback(Playback::StartingTap) => {
             eprintln!("Starting Process Tap. Allow System Audio Recording if macOS asks.");

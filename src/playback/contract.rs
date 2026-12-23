@@ -40,8 +40,15 @@ pub(crate) enum VolumeState {
     Software,
 }
 
+#[derive(Clone, Copy, Deserialize, Serialize)]
+pub(crate) enum Control {
+    Configure(StreamConfig),
+    PauseAwdl(bool),
+}
+
 #[derive(Deserialize, Serialize)]
 pub(crate) enum Event {
+    AwdlUnavailable,
     Connecting,
     Reconnecting {
         reason: String,

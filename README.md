@@ -39,7 +39,7 @@ Grant Bluetooth access if macOS prompts (and System Audio Recording access when 
 
 ### Optional AWDL suppression
 
-If peer-to-peer Wi-Fi interferes with LDAC playback, turn on **More actions → Pause AWDL** while idle. The first use prompts for administrator access to install a system-wide helper. This setting defaults to off. For a single CLI session, use `btpipe stream --pause-awdl 'Your headset'` or `btpipe test --pause-awdl 'Your headset'` with the helper installed.
+If audio stutters, press **?** to adjust the bitrate or try **Pause AWDL** during playback. Pausing AWDL may help when peer-to-peer Wi-Fi interferes with LDAC. You can also turn it on under **More actions → Pause AWDL** while idle. The first use prompts for administrator access to install a system-wide helper. This setting defaults to off. For a single CLI session, use `btpipe stream --pause-awdl 'Your headset'` or `btpipe test --pause-awdl 'Your headset'` with the helper installed.
 
 During active playback, btpipe brings down `awdl0` and `nan0`, which can interrupt AirDrop, AirPlay and Sidecar. The helper restores the interfaces when playback pauses, stops or crashes.
 

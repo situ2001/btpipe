@@ -6,6 +6,7 @@ pub(super) enum Context {
     Devices,
     Takeover,
     DevicesUnavailable,
+    NoDevices,
     Starting,
     Reconnecting,
     Streaming,
@@ -28,6 +29,7 @@ pub(super) enum Action {
     StartStream,
     StopStream,
     OpenMenu,
+    StutterHelp,
     MoveMenu(isize),
     ChooseMenuItem,
     CloseMenu,
@@ -52,6 +54,16 @@ pub(super) enum Action {
     CloseDialog,
 }
 
+pub(super) const HELP_LABEL: &str = "Audio stuttering?";
+pub(super) const HELP_CONTEXTS: &[Context] = &[
+    Context::Devices,
+    Context::Takeover,
+    Context::NoDevices,
+    Context::DevicesUnavailable,
+    Context::Streaming,
+    Context::Settings,
+];
+
 pub(super) fn registry() -> Registry<Context, Action> {
     use Action as Act;
     use Context as At;
@@ -60,6 +72,14 @@ pub(super) fn registry() -> Registry<Context, Action> {
 
     let mut registry = Registry::new();
     registry.register(Global, "Quit", [(Key::control('c'), Act::Quit)]);
+
+    for &context in HELP_CONTEXTS {
+        registry.register(
+            Local(context),
+            HELP_LABEL,
+            [(KeyCode::Char('?'), Act::StutterHelp)],
+        );
+    }
 
     for context in [At::Devices, At::Takeover, At::DevicesUnavailable] {
         registry.register(
@@ -85,7 +105,7 @@ pub(super) fn registry() -> Registry<Context, Action> {
     ] {
         registry.register(Local(context), "Settings", [(Tab, Act::SwitchFocus)]);
     }
-    for context in [At::Starting, At::Busy] {
+    for context in [At::Starting, At::Busy, At::NoDevices] {
         registry.register(Local(context), "More actions", [(Tab, Act::SwitchFocus)]);
     }
 

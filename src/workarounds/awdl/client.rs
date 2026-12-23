@@ -51,51 +51,33 @@ pub(super) fn ping(path: &Path) -> io::Result<bool> {
 /// One connection owns one suppression request. A failed write closes the
 /// connection so the helper can release it even if the release byte was lost.
 pub(crate) struct Suppressor {
-    stream: Option<UnixStream>,
+    stream: UnixStream,
     suppressed: bool,
 }
 
 impl Suppressor {
-    pub(crate) fn new(enabled: bool) -> Self {
-        let stream = if enabled {
-            connect(Path::new(SOCKET))
-                .inspect_err(|error| tracing::debug!(%error, "AWDL helper unavailable"))
-                .ok()
-        } else {
-            None
-        };
+    pub(crate) fn connect() -> io::Result<Self> {
+        Ok(Self::from_stream(connect(Path::new(SOCKET))?))
+    }
+
+    pub(crate) fn from_stream(stream: UnixStream) -> Self {
         Self {
             stream,
             suppressed: false,
         }
     }
 
-    #[cfg(test)]
-    pub(crate) fn from_stream(stream: UnixStream) -> Self {
-        Self {
-            stream: Some(stream),
-            suppressed: false,
+    pub(crate) fn set_suppressed(&mut self, enabled: bool) -> io::Result<()> {
+        if self.suppressed != enabled {
+            self.stream.write_all(if enabled { b"1" } else { b"0" })?;
+            self.suppressed = enabled;
         }
-    }
-
-    pub(crate) fn set_suppressed(&mut self, enabled: bool) {
-        if self.suppressed == enabled {
-            return;
-        }
-        let Some(stream) = self.stream.as_mut() else {
-            return;
-        };
-        let command = if enabled { b"1" } else { b"0" };
-        if let Err(error) = stream.write_all(command) {
-            tracing::debug!(%error, "Lost connection to AWDL helper");
-            self.stream = None;
-        }
-        self.suppressed = enabled;
+        Ok(())
     }
 }
 
 impl Drop for Suppressor {
     fn drop(&mut self) {
-        self.set_suppressed(false);
+        let _ = self.set_suppressed(false);
     }
 }

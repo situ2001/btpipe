@@ -1,4 +1,4 @@
-use super::{App, Focus, MeterState};
+use super::{App, Focus, MeterState, dialog::dismiss_stutter_help};
 use crate::{
     audio::{capture::Input, encoder::ldac::ChannelMode, pcm::SampleRate},
     bluetooth::Device,
@@ -28,6 +28,7 @@ pub(in crate::tui) struct Active {
     pub(in crate::tui) meter: MeterState,
     pub(in crate::tui) sent: Duration,
     pub(in crate::tui) applying_settings: bool,
+    pub(super) awdl_unavailable: bool,
     pub(super) rates: Vec<SampleRate>,
     pub(super) channel_modes: Vec<ChannelMode>,
     worker: Worker,
@@ -108,6 +109,7 @@ impl App {
             meter: MeterState::new(Instant::now()),
             sent: Duration::ZERO,
             applying_settings: false,
+            awdl_unavailable: false,
             rates: Vec::new(),
             channel_modes: Vec::new(),
             worker,
@@ -156,6 +158,7 @@ impl App {
                             | playback::Event::SettingsChanged { .. }
                     );
                     if matches!(event, playback::Event::Reconnecting { .. }) {
+                        dismiss_stutter_help(&mut self.dialog);
                         self.settings_editor = None;
                         self.focus = Focus::Devices;
                         self.last_error = None;
@@ -188,6 +191,7 @@ impl App {
                     }
                     self.trends.stop_stream();
                     self.active = None;
+                    dismiss_stutter_help(&mut self.dialog);
                     self.settings_editor = None;
                     self.devices.refresh_now();
                     if matches!(self.focus, Focus::Menu(_)) {
@@ -216,8 +220,15 @@ impl Active {
     }
 
     pub(super) fn configure(&mut self, config: StreamConfig) -> io::Result<()> {
-        self.worker.configure(config)?;
+        self.worker.send(playback::Control::Configure(config))?;
         self.applying_settings = true;
+        Ok(())
+    }
+
+    pub(super) fn set_pause_awdl(&mut self, enabled: bool) -> io::Result<()> {
+        self.worker.send(playback::Control::PauseAwdl(enabled))?;
+        self.options.pause_awdl = enabled;
+        self.awdl_unavailable = false;
         Ok(())
     }
 
@@ -227,6 +238,7 @@ impl Active {
             return;
         }
         match event {
+            Playback::AwdlUnavailable => self.awdl_unavailable = true,
             Playback::Connecting => self.phase = Phase::Connecting,
             Playback::Reconnecting { reason, .. } => {
                 self.target_kbps = None;
@@ -250,6 +262,7 @@ impl Active {
                 media_mtu,
                 ..
             } => {
+                self.awdl_unavailable = false;
                 self.endpoint = Some(endpoint);
                 self.media_mtu = Some(media_mtu);
                 self.delay_tenths_ms = None;

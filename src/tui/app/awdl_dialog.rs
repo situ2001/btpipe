@@ -25,9 +25,25 @@ fn helper_dialog(status: Status, enable: bool) -> Option<Dialog> {
 }
 
 impl App {
+    pub(in crate::tui) fn awdl_unavailable(&self) -> bool {
+        self.active
+            .as_ref()
+            .is_some_and(|active| active.awdl_unavailable)
+    }
+
+    fn set_pause_awdl(&mut self, enabled: bool) {
+        if let Some(active) = &mut self.active
+            && let Err(error) = active.set_pause_awdl(enabled)
+        {
+            self.set_error(error.to_string());
+            return;
+        }
+        self.settings.set_pause_awdl(enabled);
+    }
+
     pub(super) fn toggle_pause_awdl(&mut self) {
         if self.settings.pause_awdl() {
-            self.settings.set_pause_awdl(false);
+            self.set_pause_awdl(false);
         } else {
             self.open_awdl_manager(true);
         }
@@ -47,26 +63,26 @@ impl App {
             self.focus = Focus::Devices;
             self.dialog = Some(dialog);
         } else {
-            self.settings.set_pause_awdl(true);
+            self.set_pause_awdl(true);
         }
     }
 
     pub(super) fn finish_awdl(&mut self, action: Action, enable: bool) {
-        if action == Action::Uninstall {
-            self.awdl_status = Some(Status::NotInstalled);
-            self.settings.set_pause_awdl(false);
-        } else {
-            self.awdl_status = Some(Status::Ready);
-            if enable {
-                self.settings.set_pause_awdl(true);
-            }
-        }
         self.set_notice(match action {
             Action::Install => "AWDL helper installed.",
             Action::Update => "AWDL helper updated.",
             Action::Restart => "AWDL helper restarted.",
             Action::Uninstall => "AWDL helper uninstalled.",
         });
+        if action == Action::Uninstall {
+            self.awdl_status = Some(Status::NotInstalled);
+            self.set_pause_awdl(false);
+        } else {
+            self.awdl_status = Some(Status::Ready);
+            if enable {
+                self.set_pause_awdl(true);
+            }
+        }
     }
 }
 

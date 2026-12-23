@@ -1,6 +1,6 @@
 use super::{ACCENT, padded_panel, terminal_text};
 use crate::tui::{
-    app::{Choice, Dialog, Feedback, Setup},
+    app::{App, Choice, Dialog, Feedback, Setup},
     hal::{HalAction, HalStatus},
 };
 use crate::workarounds::awdl::{Action as AwdlAction, Status as AwdlStatus};
@@ -12,10 +12,11 @@ use ratatui::{
     widgets::{Clear, Paragraph, Wrap},
 };
 
-pub(super) fn render(frame: &mut Frame, area: Rect, dialog: &Dialog) {
+pub(super) fn render(frame: &mut Frame, area: Rect, dialog: &Dialog, app: &App) {
     let width = area.width.min(60);
     let inner_width = usize::from(width.saturating_sub(4)).max(1);
     let title = match dialog.setup {
+        Setup::Stuttering => " Audio stuttering? ",
         Setup::Hal { .. } => " HAL driver ",
         Setup::Awdl { .. } => " AWDL helper ",
     };
@@ -27,7 +28,7 @@ pub(super) fn render(frame: &mut Frame, area: Rect, dialog: &Dialog) {
             Line::from("Use the macOS dialog to authorize or cancel.").fg(Color::Gray),
         ]
     } else {
-        dialog_lines(dialog)
+        dialog_lines(dialog, app)
     };
     let content_rows: usize = lines
         .iter()
@@ -57,17 +58,28 @@ pub(super) fn render(frame: &mut Frame, area: Rect, dialog: &Dialog) {
     );
 }
 
-fn dialog_lines(dialog: &Dialog) -> Vec<Line<'static>> {
-    let (status_text, status_color) = status_line(dialog.setup);
-    let mut lines = vec![
-        Line::from(status_text).fg(status_color).bold(),
-        Line::default(),
-    ];
+fn dialog_lines(dialog: &Dialog, app: &App) -> Vec<Line<'static>> {
+    let mut lines = vec![status_line(dialog.setup), Line::default()];
 
     for (index, &choice) in dialog.choices.iter().enumerate() {
         let selected = index == dialog.selected;
         let label = choice_label(choice, dialog.setup);
-        let prefix = if selected { "› " } else { "  " };
+        let value = match choice {
+            Choice::AdjustBitrate => {
+                let config = app.options().stream;
+                Some(config.bitrate.label(config.sample_rate))
+            }
+            Choice::TogglePauseAwdl => Some(if app.awdl_unavailable() {
+                "Unavailable".to_owned()
+            } else if app.settings.pause_awdl() {
+                "On".to_owned()
+            } else {
+                "Off".to_owned()
+            }),
+            _ => None,
+        };
+        // Preserve the cursor column when Paragraph trims wrapped lines.
+        let prefix = if selected { "› " } else { "\u{a0} " };
         let style = if selected {
             let color = if choice.uninstalls() {
                 Color::LightRed
@@ -78,18 +90,35 @@ fn dialog_lines(dialog: &Dialog) -> Vec<Line<'static>> {
         } else {
             Style::default()
         };
-        lines.push(Line::from(format!("{prefix}{label}")).style(style));
+        let text = match value {
+            Some(value) => format!("{prefix}{label:<20}{value}"),
+            None => format!("{prefix}{label}"),
+        };
+        lines.push(Line::from(text).style(style));
     }
 
     if matches!(dialog.setup, Setup::Awdl { .. }) {
         lines.push(Line::default());
         lines.push(Line::from(
-            "With Pause AWDL on, AirDrop, AirPlay and Sidecar pause only while audio plays. \
-             They resume automatically on pause, stop or a btpipe crash.",
+            "Pause AWDL can interrupt AirDrop, AirPlay and Sidecar during playback. \
+             Any local user can request this while the system-wide helper is installed.",
         ));
     }
 
     let note = match dialog.selected_choice() {
+        Choice::AdjustBitrate | Choice::TogglePauseAwdl => {
+            lines.push(Line::default());
+            lines.push(Line::from(
+                "Pausing AWDL may reduce wireless interference. It can interrupt AirDrop, AirPlay and Sidecar during playback.",
+            ));
+            if app.awdl_unavailable() {
+                lines.push(Line::default());
+                lines.push(
+                    Line::from("Turn Pause AWDL off and back on to reconnect the helper.").yellow(),
+                );
+            }
+            return lines;
+        }
         Choice::Awdl(_) => "Requires administrator access",
         Choice::Hal(_) => "Requires administrator access · restarts Core Audio",
         Choice::ContinueStream => "Uses the currently loaded driver",
@@ -120,8 +149,9 @@ fn progress_label(choice: Choice) -> &'static str {
     }
 }
 
-fn status_line(setup: Setup) -> (&'static str, Color) {
-    match setup {
+fn status_line(setup: Setup) -> Line<'static> {
+    let (text, color) = match setup {
+        Setup::Stuttering => return Line::from("Try a lower bitrate for more stable playback."),
         Setup::Hal { status, .. } => match status {
             HalStatus::NotInstalled { loaded: false } => ("Not installed", Color::Yellow),
             HalStatus::NotInstalled { loaded: true } => {
@@ -137,7 +167,8 @@ fn status_line(setup: Setup) -> (&'static str, Color) {
             AwdlStatus::Stopped => ("Stopped", Color::Yellow),
             AwdlStatus::Ready => ("Ready", Color::Green),
         },
-    }
+    };
+    Line::from(text).fg(color).bold()
 }
 
 fn choice_label(choice: Choice, setup: Setup) -> &'static str {
@@ -150,6 +181,8 @@ fn choice_label(choice: Choice, setup: Setup) -> &'static str {
     );
     let enable = matches!(setup, Setup::Awdl { enable: true, .. });
     match choice {
+        Choice::AdjustBitrate => "Adjust bitrate",
+        Choice::TogglePauseAwdl => "Pause AWDL",
         Choice::Hal(HalAction::Install) if start => "Install driver & start",
         Choice::Hal(HalAction::Install) => "Install driver",
         Choice::Hal(HalAction::Update) if start => "Update driver & start",

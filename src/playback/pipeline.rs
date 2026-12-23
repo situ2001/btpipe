@@ -1,5 +1,5 @@
 use super::{
-    Event, OutputOptions, StreamConfig, VolumeState,
+    Control, Event, OutputOptions, StreamConfig, VolumeState,
     lifecycle::{Idle, Lifecycle},
     telemetry::{LevelMeter, StreamTrends},
 };
@@ -23,7 +23,8 @@ use tracing::{Level, enabled, info, trace};
 
 pub(super) struct Output<'a> {
     lifecycle: &'a mut Lifecycle,
-    awdl: Suppressor,
+    awdl: Option<Suppressor>,
+    pause_awdl: bool,
     encoder: StreamEncoder,
     config: StreamConfig,
     sent_samples: u64,
@@ -36,7 +37,7 @@ pub(super) struct Output<'a> {
 
 pub(super) struct StreamInputs<'a> {
     pub(super) input: Input,
-    pub(super) controls: &'a Receiver<StreamConfig>,
+    pub(super) controls: &'a Receiver<Control>,
     pub(super) remote: Option<&'a Receiver<VolumeState>>,
     pub(super) rates: &'a [SampleRate],
     pub(super) modes: &'a [ChannelMode],
@@ -106,9 +107,10 @@ impl<'a> Output<'a> {
         lifecycle: &'a mut Lifecycle,
     ) -> Self {
         lifecycle.output_ready(Instant::now());
-        Self {
+        let mut output = Self {
             lifecycle,
-            awdl: Suppressor::new(options.pause_awdl),
+            awdl: None,
+            pause_awdl: false,
             encoder,
             config,
             sent_samples: 0,
@@ -119,6 +121,38 @@ impl<'a> Output<'a> {
                 .then(|| Box::new(LevelMeter::new(config.sample_rate))),
             trends,
             dsp: DspProcessor::new(config.sample_rate, config.crossfeed),
+        };
+        output.set_pause_awdl(options.pause_awdl);
+        output
+    }
+
+    pub(super) fn pause_awdl(&self) -> bool {
+        self.pause_awdl
+    }
+
+    fn set_pause_awdl(&mut self, enabled: bool) {
+        self.pause_awdl = enabled;
+        self.awdl = if enabled {
+            match Suppressor::connect() {
+                Ok(client) => Some(client),
+                Err(error) => {
+                    tracing::debug!(%error, "AWDL helper unavailable");
+                    (self.report)(Event::AwdlUnavailable);
+                    None
+                }
+            }
+        } else {
+            None
+        };
+    }
+
+    fn suppress_awdl(&mut self, playing: bool) {
+        if let Some(client) = &mut self.awdl
+            && let Err(error) = client.set_suppressed(playing)
+        {
+            tracing::debug!(%error, "Lost connection to AWDL helper");
+            self.awdl = None;
+            (self.report)(Event::AwdlUnavailable);
         }
     }
 
@@ -233,7 +267,14 @@ impl<'a> Output<'a> {
     }
 
     fn apply_controls(&mut self, inputs: &StreamInputs<'_>) -> Option<StreamConfig> {
-        let next = inputs.controls.try_iter().last()?;
+        let mut config = None;
+        for control in inputs.controls.try_iter() {
+            match control {
+                Control::Configure(next) => config = Some(next),
+                Control::PauseAwdl(enabled) => self.set_pause_awdl(enabled),
+            }
+        }
+        let next = config?;
         if !inputs.rates.contains(&next.sample_rate) {
             (self.report)(Event::SettingsRejected(format!(
                 "Headset does not support {} Hz LDAC",
@@ -287,7 +328,7 @@ impl<'a> Output<'a> {
         if driver.is_suspended() {
             driver.resume()?;
         }
-        self.awdl.set_suppressed(true);
+        self.suppress_awdl(true);
         if let Some(packet) = self.submit(driver, block)? {
             self.record_sent(packet)?;
         }
@@ -315,7 +356,7 @@ impl<'a> Output<'a> {
     }
 
     fn pcm_received(&mut self, input: Input) {
-        self.awdl.set_suppressed(true);
+        self.suppress_awdl(true);
         if self.lifecycle.pcm_received() {
             (self.report)(Event::WaitingForAudio(input));
         }
@@ -403,13 +444,13 @@ impl<'a> Output<'a> {
 
     fn wait_for_audio(&mut self, input: Input) {
         // The headset may reject the later SUSPEND, leaving us waiting indefinitely.
-        self.awdl.set_suppressed(false);
+        self.suppress_awdl(false);
         self.discontinuity();
         (self.report)(Event::WaitingForAudio(input));
     }
 
     fn mark_suspended(&mut self) {
-        self.awdl.set_suppressed(false);
+        self.suppress_awdl(false);
         self.lifecycle.mark_suspended();
         self.discontinuity();
         (self.report)(Event::Suspended);
@@ -542,7 +583,7 @@ mod tests {
         let mut output = output(&mut report, &mut lifecycle)?;
         let (client, mut helper) = UnixStream::pair()?;
         helper.set_nonblocking(true)?;
-        output.awdl = Suppressor::from_stream(client);
+        output.awdl = Some(Suppressor::from_stream(client));
 
         let mut next_command = || -> io::Result<u8> {
             let mut byte = [0];
@@ -573,6 +614,37 @@ mod tests {
         drop(output);
         assert_eq!(next_command()?, b'0');
         assert_eq!(helper.read(&mut [0])?, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn live_awdl_toggle_releases_the_helper_without_restarting_playback() -> io::Result<()> {
+        use std::{io::Read, os::unix::net::UnixStream};
+
+        let mut report = |_| {};
+        let mut lifecycle = connected();
+        let mut output = output(&mut report, &mut lifecycle)?;
+        let (client, mut helper) = UnixStream::pair()?;
+        helper.set_nonblocking(true)?;
+        output.awdl = Some(Suppressor::from_stream(client));
+        output.pause_awdl = true;
+        output.pcm_received(Input::Hal);
+        let (sender, controls) = mpsc::channel();
+        let inputs = StreamInputs {
+            input: Input::Hal,
+            controls: &controls,
+            remote: None,
+            rates: &SampleRate::OPTIONS,
+            modes: &ChannelMode::OPTIONS,
+            follow_rate: false,
+        };
+        assert!(sender.send(Control::PauseAwdl(false)).is_ok());
+        assert_eq!(output.apply_controls(&inputs), None);
+        assert!(!output.pause_awdl());
+        output.pcm_received(Input::Hal);
+        let mut commands = Vec::new();
+        helper.read_to_end(&mut commands)?;
+        assert_eq!(commands, b"10");
         Ok(())
     }
 
@@ -857,7 +929,7 @@ mod tests {
             crossfeed: CrossfeedMode::Bs2b,
             ..output.config
         };
-        assert!(sender.send(local).is_ok());
+        assert!(sender.send(Control::Configure(local)).is_ok());
         assert_eq!(output.apply_controls(&inputs), None);
         assert_eq!(output.config, local);
         assert!(output.lifecycle.is_suspended());
@@ -871,7 +943,7 @@ mod tests {
                 ..local
             },
         ] {
-            assert!(sender.send(next).is_ok());
+            assert!(sender.send(Control::Configure(next)).is_ok());
             assert_eq!(output.apply_controls(&inputs), Some(next));
         }
         Ok(())
