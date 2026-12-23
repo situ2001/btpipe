@@ -126,7 +126,7 @@ mod tests {
     }
 
     #[test]
-    fn device_profiles_round_trip_per_normalized_address() {
+    fn device_profiles_round_trip_per_normalized_address() -> serde_json::Result<()> {
         let mut profiles = HashMap::new();
         let high_res = StreamConfig {
             sample_rate: SampleRate::Hz96000,
@@ -147,9 +147,10 @@ mod tests {
         let Some(json) = encode_profiles(&profiles) else {
             panic!("profiles should serialize to JSON");
         };
-        let stored: serde_json::Value = serde_json::from_str(&json).unwrap();
+        let stored: serde_json::Value = serde_json::from_str(&json)?;
         assert_eq!(stored["AA-BB-CC-DD-EE-02"]["version"], "V1");
         assert_eq!(decode_profiles(&json), profiles);
         assert!(decode_profiles("not json").is_empty());
+        Ok(())
     }
 }

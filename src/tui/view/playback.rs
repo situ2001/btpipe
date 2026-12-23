@@ -90,7 +90,12 @@ pub(super) fn render(frame: &mut Frame, area: Rect, app: &App) {
                 .flatten()
         });
     let inner_width = area.width.saturating_sub(4);
-    lines.extend(settings::rows(sliders, editing, live_auto_kbps, inner_width));
+    lines.extend(settings::rows(
+        sliders,
+        editing,
+        live_auto_kbps,
+        inner_width,
+    ));
 
     if let Some(active) = &app.active {
         if active.applying_settings {
@@ -208,10 +213,7 @@ fn signal_path_line(active: &Active) -> Option<Line<'static>> {
         ]);
     }
     if active.options.follow_rate {
-        spans.extend([
-            Span::raw(" · ").dark_gray(),
-            Span::raw("Auto").fg(ACCENT),
-        ]);
+        spans.extend([Span::raw(" · ").dark_gray(), Span::raw("Auto").fg(ACCENT)]);
     }
     Some(Line::from(spans))
 }
@@ -369,7 +371,10 @@ fn format_delay_ms(tenths_ms: u16) -> String {
 
 fn probe_lines(lines: &mut Vec<Line<'_>>, sinks: &[Sink]) {
     if sinks.is_empty() {
-        lines.push(labeled("Probe", Span::raw("No AVDTP endpoints").dark_gray()));
+        lines.push(labeled(
+            "Probe",
+            Span::raw("No AVDTP endpoints").dark_gray(),
+        ));
         return;
     }
     for sink in sinks {
@@ -429,8 +434,16 @@ mod tests {
         );
         let lines = level_meter_lines(&meter, 50);
         assert_eq!(lines.len(), 2);
-        let left_text: String = lines[0].spans.iter().map(|span| span.content.as_ref()).collect();
-        let right_text: String = lines[1].spans.iter().map(|span| span.content.as_ref()).collect();
+        let left_text: String = lines[0]
+            .spans
+            .iter()
+            .map(|span| span.content.as_ref())
+            .collect();
+        let right_text: String = lines[1]
+            .spans
+            .iter()
+            .map(|span| span.content.as_ref())
+            .collect();
         assert!(left_text.contains("Level"));
         assert!(left_text.contains("L "));
         assert!(left_text.contains("-4.2 dB"));
@@ -449,7 +462,13 @@ mod tests {
 
         let yellow_line = render_meter_channel("Level", "L", -10.0, -2.0, -2.0, 24, None);
         let red_line = render_meter_channel("Level", "L", -8.0, -0.5, -0.5, 24, None);
-        assert_eq!(yellow_line.spans.last().and_then(|span| span.style.fg), Some(Color::Yellow));
-        assert_eq!(red_line.spans.last().and_then(|span| span.style.fg), Some(Color::LightRed));
+        assert_eq!(
+            yellow_line.spans.last().and_then(|span| span.style.fg),
+            Some(Color::Yellow)
+        );
+        assert_eq!(
+            red_line.spans.last().and_then(|span| span.style.fg),
+            Some(Color::LightRed)
+        );
     }
 }
